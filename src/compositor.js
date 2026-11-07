@@ -110,6 +110,7 @@ export class Compositor {
     this.ctx = canvas.getContext('2d', { alpha: false });
     this.feeds = { screen: null, camera: null };
     this.crops = { screen: null, camera: null }; // part of the source to use, as fractions
+    this.filters = { screen: 'none', camera: 'none' }; // CSS filter (brightness, contrast...)
     this.logo = null; // { img, pos, size, opacity }
     this.display = { screen: null, camera: null };
     this.order = ['screen', 'camera'];
@@ -132,6 +133,10 @@ export class Compositor {
 
   setFeed(name, feed) {
     this.feeds[name] = feed;
+  }
+
+  setFilter(name, filter) {
+    this.filters[name] = filter || 'none';
   }
 
   setCrop(name, crop) {
@@ -229,13 +234,13 @@ export class Compositor {
       const d = this.display[name];
       const feed = this.feeds[name];
       if (!d || !feed) continue;
-      this.drawLayer(d, feed, name === 'camera' && this.mirror, this.crops[name]);
+      this.drawLayer(d, feed, name === 'camera' && this.mirror, this.crops[name], this.filters[name]);
     }
     this.drawLogo();
     ctx.restore();
   }
 
-  drawLayer(d, feed, mirror, crop = null) {
+  drawLayer(d, feed, mirror, crop = null, filter = 'none') {
     if (d.op <= 0.004 || d.w < 2 || d.h < 2) return;
     const { ctx } = this;
     const r = Math.max(0, Math.min(d.r, d.w / 2, d.h / 2));
@@ -264,6 +269,7 @@ export class Compositor {
     const sh = crop ? feed.h * crop.h : feed.h;
     if (img && sw && sh) {
       const c = cropFor(d, sw, sh);
+      ctx.filter = filter;
       if (mirror) {
         ctx.translate(d.x * 2 + d.w, 0);
         ctx.scale(-1, 1);
@@ -301,14 +307,41 @@ export class Compositor {
     return this.captureTrack;
   }
 
+  // A small copy of every output frame, recorded alongside the video: the
+  // editor opens with a light file that seeks in a few milliseconds.
+  startPreviewOutput() {
+    if (!this.generator) return null;
+    const k = 480 / Math.min(this.W, this.H);
+    this.pCanvas = new OffscreenCanvas(Math.round((this.W * k) / 2) * 2, Math.round((this.H * k) / 2) * 2);
+    this.pCtx = this.pCanvas.getContext('2d', { alpha: false });
+    this.pGenerator = new MediaStreamTrackGenerator({ kind: 'video' });
+    this.pWriter = this.pGenerator.writable.getWriter();
+    return this.pGenerator;
+  }
+
   pushFrame() {
     if (!this.writer) return;
     if (this.writer.desiredSize !== null && this.writer.desiredSize <= 0) return; // encoder busy: drop
-    const frame = new VideoFrame(this.canvas, { timestamp: Math.round(performance.now() * 1000) });
+    const timestamp = Math.round(performance.now() * 1000);
+    const frame = new VideoFrame(this.canvas, { timestamp });
     this.writer.write(frame).catch(() => frame.close());
+    const pw = this.pWriter;
+    if (pw && !(pw.desiredSize !== null && pw.desiredSize <= 0)) {
+      this.pCtx.drawImage(this.canvas, 0, 0, this.pCanvas.width, this.pCanvas.height);
+      const small = new VideoFrame(this.pCanvas, { timestamp });
+      pw.write(small).catch(() => small.close());
+    }
   }
 
   stopOutput() {
+    if (this.pWriter) {
+      this.pWriter.close().catch(() => {});
+      this.pWriter = null;
+    }
+    if (this.pGenerator) {
+      this.pGenerator.stop();
+      this.pGenerator = null;
+    }
     if (this.writer) {
       this.writer.close().catch(() => {});
       this.writer = null;

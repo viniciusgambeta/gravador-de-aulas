@@ -160,6 +160,14 @@
               <video id="cam-video" autoplay muted playsinline></video>
               <div class="cam-empty"><i data-icon="cameraOff" data-size="22"></i><span>Sem câmera</span></div>
             </div>
+            <details class="cam-adjust" id="cam-adjust">
+              <summary><i data-icon="sun" data-size="15"></i> Ajustar imagem <span id="cam-adjust-state"></span></summary>
+              <label class="slider-row" id="cam-exp-row" hidden><span>Exposição</span><input type="range" id="cam-exp" /><output id="cam-exp-val">0</output></label>
+              <label class="slider-row"><span>Brilho</span><input type="range" id="cam-bright" min="50" max="170" step="1" value="100" /><output id="cam-bright-val">100%</output></label>
+              <label class="slider-row"><span>Contraste</span><input type="range" id="cam-contrast" min="60" max="150" step="1" value="100" /><output id="cam-contrast-val">100%</output></label>
+              <label class="slider-row"><span>Cor</span><input type="range" id="cam-sat" min="0" max="180" step="1" value="100" /><output id="cam-sat-val">100%</output></label>
+              <div class="cam-adjust-foot"><small id="cam-exp-note"></small><button class="btn sm ghost" id="cam-adjust-reset">Restaurar</button></div>
+            </details>
           </div>
 
           <div class="field">
@@ -238,6 +246,10 @@
           <input type="checkbox" class="switch" id="set-mirror" />
         </div>
         <div class="set-row">
+          <div class="set-label"><b>Minimizar o app ao começar a gravar</b><small>Desligado, o estúdio continua aberto (ele nunca aparece no vídeo).</small></div>
+          <input type="checkbox" class="switch" id="set-minimize" />
+        </div>
+        <div class="set-row">
           <div class="set-label"><b>Sincronia da voz com a boca</b><small id="set-sync-note">—</small></div>
           <button class="btn" id="set-sync-cal">Calibrar com palmas</button>
         </div>
@@ -306,7 +318,7 @@
           </div>
         </div>
         <div class="set-row">
-          <div class="set-label"><b>Adicionar a intro automaticamente</b><small>Dá para desligar em cada vídeo, no editor.</small></div>
+          <div class="set-label"><b>Intro ligada por padrão</b><small>Define se o botão “Intro” já vem ligado no editor de cada vídeo. Dá para mudar vídeo a vídeo.</small></div>
           <input type="checkbox" class="switch" id="intro-enabled" />
         </div>
 
@@ -559,9 +571,11 @@
           <button class="btn sm" id="cut-pauses" title="Encontra e remove silêncios longos"><i data-icon="wand" data-size="15"></i> Remover pausas</button>
           <div class="pop" id="cut-pause-pop" hidden>
             <h4>Remover pausas longas</h4>
-            <p>Corta os silêncios para a aula ficar mais dinâmica. Fica um respiro curto antes e depois da fala.</p>
-            <label class="pop-slider"><span>Pausas com mais de</span><output id="cut-pause-val">1,0 s</output>
-              <input type="range" id="cut-pause-min" min="0.5" max="3" step="0.1" value="1" /></label>
+            <p>Corta os silêncios para a aula ficar mais dinâmica. Fica só um respiro curto em volta da fala.</p>
+            <label class="pop-slider"><span>Pausas com mais de</span><output id="cut-pause-val">0,6 s</output>
+              <input type="range" id="cut-pause-min" min="0.3" max="3" step="0.1" value="0.6" /></label>
+            <label class="pop-slider"><span>Respiro em volta da fala</span><output id="cut-pause-pad-val">0,15 s</output>
+              <input type="range" id="cut-pause-pad" min="0.05" max="0.5" step="0.05" value="0.15" /></label>
             <div class="pop-result" id="cut-pause-result"></div>
             <div class="pop-actions">
               <button class="btn sm ghost" id="cut-pause-cancel">Cancelar</button>
@@ -569,6 +583,23 @@
             </div>
           </div>
         </div>
+        <div class="pop-anchor">
+          <button class="btn sm" id="cut-fillers" title="Encontra hesitações como “ééé”, “ããã”, “hum”"><i data-icon="search" data-size="15"></i> Vícios</button>
+          <div class="pop" id="cut-filler-pop" hidden>
+            <h4>Vícios de linguagem (“ééé”, “ããã”, “hum”)</h4>
+            <p>Selecione um “ééé” na linha do tempo e procure os parecidos, ou deixe o app procurar sons arrastados. Eles ficam em rosa: <kbd>N</kbd> vai para o próximo e <kbd>Del</kbd> remove.</p>
+            <label class="pop-slider"><span>Sensibilidade</span><output id="cut-filler-val">Média</output>
+              <input type="range" id="cut-filler-sens" min="0" max="1" step="0.05" value="0.5" /></label>
+            <div class="pop-result" id="cut-filler-result"></div>
+            <div class="pop-actions">
+              <button class="btn sm ghost" id="cut-filler-clear">Limpar</button>
+              <button class="btn sm" id="cut-filler-auto">Procurar sem exemplo</button>
+              <button class="btn sm" id="cut-filler-like">Parecidos com a seleção</button>
+              <button class="btn sm primary" id="cut-filler-apply" disabled>Remover todos</button>
+            </div>
+          </div>
+        </div>
+        <button class="btn sm" id="cut-marks"><i data-icon="flag" data-size="15"></i> Erros <span class="count" id="cut-marks-n"></span></button>
         <span class="divider"></span>
         <button class="btn ghost sm icon" id="cut-undo" title="Desfazer (Ctrl+Z)"><i data-icon="undo" data-size="16"></i></button>
         <button class="btn ghost sm icon" id="cut-redo" title="Refazer (Ctrl+Shift+Z)"><i data-icon="redo" data-size="16"></i></button>
@@ -577,7 +608,7 @@
         <span class="cut-summary" id="cut-summary"></span>
         <div class="cut-zoom">
           <button class="btn ghost sm icon" id="cut-zoom-out" title="Diminuir zoom"><i data-icon="zoomOut" data-size="16"></i></button>
-          <button class="btn ghost sm icon" id="cut-zoom-in" title="Aumentar zoom (Ctrl + roda)"><i data-icon="zoomIn" data-size="16"></i></button>
+          <button class="btn ghost sm icon" id="cut-zoom-in" title="Aumentar zoom (+ ou Ctrl + roda; Z = zoom na seleção)"><i data-icon="zoomIn" data-size="16"></i></button>
           <button class="btn ghost sm icon" id="cut-zoom-fit" title="Ver o vídeo inteiro"><i data-icon="fit" data-size="16"></i></button>
         </div>
       </div>
@@ -593,8 +624,7 @@
         </div>
       </div>
     </div>
-    <p class="cut-hint"><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> volta · pausa · acelera · <b>Arraste</b> para selecionar e aperte <kbd>Del</kbd> para remover · <b>Clique numa emenda</b> (marcador vermelho) para restaurar ou pôr uma transição · <kbd>T</kbd> insere transição na agulha</p>
-    <video id="cut-thumb-video" muted preload="auto" hidden></video>
+    <p class="cut-hint"><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> volta · pausa · acelera · <b>Arraste</b> para selecionar (gruda entre as palavras; <kbd>Alt</kbd> solta) e <kbd>Del</kbd> remove · <kbd>N</kbd> próximo erro/vício · <kbd>M</kbd> marca · <kbd>+</kbd> <kbd>−</kbd> <kbd>Z</kbd> zoom · <kbd>Enter</kbd> ouve a emenda · <kbd>T</kbd> transição</p>
   </section>
 
   <!-- ============================================================ export progress -->

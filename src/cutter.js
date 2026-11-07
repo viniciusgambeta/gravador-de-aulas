@@ -5,6 +5,7 @@
 // without a stall, and the audio can be delayed to fix lip sync.
 
 import { icon } from './icons.js';
+import { analyzeTimbre, findHesitations } from './hesitations.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -37,7 +38,6 @@ export class Cutter {
     // through Web Audio made Chromium drop most frames and stall.)
     this.audio = $('#cut-audio');
     for (const v of this.players) v.muted = true;
-    this.thumbVideo = $('#cut-thumb-video');
     this.scroller = $('#cut-scroller');
     this.inner = $('#cut-inner');
     this.canvas = $('#cut-canvas');
@@ -47,6 +47,8 @@ export class Cutter {
     this.thumbCanvas = $('#cut-hover canvas');
     this.pop = $('#cut-pause-pop');
     this.syncPop = $('#cut-sync-pop');
+    this.fillerPop = $('#cut-filler-pop');
+    this.sheetImgs = [];
     this.p = null;
     this.pps = 10;
     this.fitMode = true;
@@ -93,6 +95,12 @@ export class Cutter {
     this.useIntro = !!this.intro && enabled;
     this.trans = this.getTransition(project);
     this.audioDelay = Number.isFinite(project.audioDelay) ? project.audioDelay : this.getAudioDelay();
+    this.markers = [...(project.markers || [])].sort((a, b) => a - b);
+    this.fillers = null;
+    this.timbre = null;
+    this.levelsCache = null;
+    this.thumbs = null;
+    this.sheetImgs = [];
     this.fitMode = true;
     this.speedIdx = 0;
 
@@ -110,8 +118,14 @@ export class Cutter {
     this.el.hidden = false;
     document.body.classList.add('editing');
 
-    this.videoUrl = null;
-    for (const v of [...this.players, this.thumbVideo, this.audio]) v.src = project.url;
+    // The players use a light video: the one recorded with the lesson, or one
+    // made earlier (cached). Sound always comes from the original.
+    this.videoUrl = project.preview
+      ? await this.api.media.url(project.preview)
+      : await this.api.media.cachedProxy(project.path).catch(() => null);
+    if (this.p !== project) return;
+    for (const v of this.players) v.src = this.videoUrl || project.url;
+    this.audio.src = project.url;
     if (this.trans) this.clip.src = this.trans.url;
     else this.clip.removeAttribute('src');
     for (const v of [...this.players, this.clip, this.audio]) v.playbackRate = 1;
@@ -130,15 +144,31 @@ export class Cutter {
     this.show(0);
     this.seek(0);
     this.renderAll();
-    this.loadWaveform();
+    const waveDone = this.loadWaveform();
     this.pendingPreview = null;
+    if (this.videoUrl) {
+      this.loadThumbs(project.preview || this.videoUrl);
+      return;
+    }
     const useWhenReady = (url) => {
       if (this.p !== project || !url) return;
       this.pendingPreview = url;
       if (!this.playing) this.usePreview();
     };
-    this.api.media.previewVideo(project.path).then(useWhenReady)
-      .then(() => this.api.media.proxyVideo(project.path)).then(useWhenReady).catch(() => {});
+    // the audio analysis first: it is what pause and hesitation finding need
+    waveDone.then(() => this.api.media.previewVideo(project.path)).then(useWhenReady)
+      .then(() => this.api.media.proxyVideo(project.path))
+      .then((url) => { useWhenReady(url); if (url) this.loadThumbs(url); })
+      .catch(() => {});
+  }
+
+  loadThumbs(file) {
+    const project = this.p;
+    this.api.media.thumbs(file, this.duration).then((t) => {
+      if (this.p !== project) return;
+      this.thumbs = t;
+      this.sheetImgs = [];
+    }).catch(() => {});
   }
 
   usePreview() {
@@ -146,13 +176,13 @@ export class Cutter {
     if (!url) return;
     this.pendingPreview = null;
     this.videoUrl = url;
-    for (const v of [...this.players, this.thumbVideo]) v.src = url;
+    for (const v of this.players) v.src = url;
     this.players[0].addEventListener('loadedmetadata', () => this.seek(this.t), { once: true });
   }
 
   close() {
     this.pause();
-    for (const v of [...this.players, this.clip, this.thumbVideo, this.audio]) {
+    for (const v of [...this.players, this.clip, this.audio]) {
       v.removeAttribute('src');
       v.load();
     }
@@ -166,7 +196,7 @@ export class Cutter {
   // export replaces the final file or moves the originals to the Recycle Bin.
   releaseMedia() {
     this.pause();
-    for (const v of [...this.players, this.clip, this.thumbVideo, this.audio]) {
+    for (const v of [...this.players, this.clip, this.audio]) {
       v.removeAttribute('src');
       v.load();
     }
@@ -174,7 +204,7 @@ export class Cutter {
 
   restoreMedia() {
     if (!this.p) return;
-    for (const v of [this.thumbVideo, this.audio]) v.src = this.p.url;
+    this.audio.src = this.p.url;
     for (const v of this.players) v.src = this.videoUrl || this.p.url;
     if (this.trans) this.clip.src = this.trans.url;
     this.players[0].addEventListener('loadedmetadata', () => this.seek(this.t), { once: true });
@@ -213,6 +243,7 @@ export class Cutter {
       this.wave = new Float32Array(buf);
       this.db = new Float32Array(this.wave.length);
       for (let i = 0; i < this.wave.length; i++) this.db[i] = 20 * Math.log10(Math.max(this.wave[i], 1e-7));
+      this.levelsCache = null;
       this.waveState = 'ready';
     } catch {
       this.waveState = 'none';
@@ -503,33 +534,55 @@ export class Cutter {
     return this.sdb;
   }
 
-  detectPauses(minPause) {
-    if (!this.wave || this.wave.length < 10) return [];
-    const db = this.smoothedDb();
-    const sorted = Float32Array.from(db).sort();
+  // Noise floor, speech level and the line between them (dB).
+  levels() {
+    if (this.levelsCache) return this.levelsCache;
+    const sorted = Float32Array.from(this.smoothedDb()).sort();
     const noise = sorted[Math.floor(sorted.length * 0.1)];
     const speech = sorted[Math.floor(sorted.length * 0.9)];
-    if (speech - noise < 10) return [];
-    const thr = Math.max(noise + 8, speech - 14);
-    const pad = 0.2;
+    this.levelsCache = { noise, speech, thr: Math.max(noise + 8, speech - 14), ok: speech - noise >= 10 };
+    return this.levelsCache;
+  }
+
+  // Silences in the source, edge to edge: found on the smoothed loudness (so
+  // gaps between syllables don't count), then the edges are pushed to where
+  // the sound really stops and starts, soft endings like a final "s" included.
+  silences(minLen) {
+    if (!this.wave || this.wave.length < 10) return [];
+    const db = this.smoothedDb();
+    const raw = this.db;
+    const { noise, thr, ok } = this.levels();
+    if (!ok) return [];
+    const soft = noise + 6;
     const out = [];
-    let start = -1;
     const n = db.length;
+    let start = -1;
     for (let i = 0; i <= n; i++) {
       const loud = i < n && db[i] > thr;
       if (!loud && start < 0 && i < n) start = i;
       if ((loud || i === n) && start >= 0) {
-        const t0 = start * BIN;
-        const t1 = Math.min(i * BIN, this.duration);
-        if (t1 - t0 >= minPause) {
-          // Word endings (a final "s", breath-out) trail off quietly: keep 300 ms
-          // after speech and 150 ms before it starts again.
-          const a = t0 <= 0.05 ? 0 : t0 + pad + 0.1;
-          const b = t1 >= this.duration - 0.05 ? this.duration : t1 - 0.15;
-          if (b - a >= 0.2) out.push([this.snap(a), this.snap(b)]);
-        }
+        let e = start;
+        while (e > 0 && e > start - 8 && raw[e - 1] <= soft) e--;
+        while (e < i && raw[e] > soft) e++;
+        let s = i;
+        while (s < n && s < i + 8 && raw[s] <= soft) s++;
+        while (s > e && raw[s - 1] > soft) s--;
+        const a = start === 0 ? 0 : e * BIN;
+        const b = i === n ? this.duration : Math.min(s * BIN, this.duration);
+        if (b - a >= minLen) out.push([a, b]);
         start = -1;
       }
+    }
+    return out;
+  }
+
+  // Pauses to cut, keeping `pad` seconds of air next to the speech.
+  detectPauses(minPause, pad = 0.15) {
+    const out = [];
+    for (const [s, e] of this.silences(minPause)) {
+      const a = s <= 0.05 ? 0 : s + pad;
+      const b = e >= this.duration - 0.05 ? this.duration : e - pad;
+      if (b - a >= 0.1) out.push([this.snap(a), this.snap(b)]);
     }
     return out.filter(([a, b]) => !this.removed.some(([x, y]) => a >= x && b <= y));
   }
@@ -540,6 +593,7 @@ export class Cutter {
       return;
     }
     this.syncPop.hidden = true;
+    this.fillerPop.hidden = true;
     this.pop.hidden = false;
     this.updatePop();
   }
@@ -547,6 +601,7 @@ export class Cutter {
   closePops() {
     this.pop.hidden = true;
     this.syncPop.hidden = true;
+    this.fillerPop.hidden = true;
     this.candidates = null;
     this.requestDraw();
   }
@@ -554,9 +609,13 @@ export class Cutter {
   updatePop() {
     const input = $('#cut-pause-min');
     const min = Number(input.value);
-    input.style.setProperty('--p', `${((min - 0.5) / 2.5) * 100}%`);
+    const padIn = $('#cut-pause-pad');
+    const pad = Number(padIn.value);
+    for (const el of [input, padIn]) el.style.setProperty('--p', `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
     $('#cut-pause-val').textContent = `${min.toFixed(1).replace('.', ',')} s`;
-    this.candidates = this.detectPauses(min);
+    $('#cut-pause-pad-val').textContent = `${pad.toFixed(2).replace('.', ',')} s`;
+    try { localStorage.setItem('pauses', JSON.stringify({ min, pad })); } catch { /* private storage */ }
+    this.candidates = this.detectPauses(min, pad);
     const total = this.candidates.reduce((s, [a, b]) => s + (b - a), 0);
     $('#cut-pause-result').innerHTML = this.candidates.length
       ? `<b>${this.candidates.length}</b> ${this.candidates.length === 1 ? 'pausa encontrada' : 'pausas encontradas'} · <b>−${fmtLen(total)}</b>`
@@ -575,6 +634,161 @@ export class Cutter {
       `${list.length} ${list.length === 1 ? 'pausa removida' : 'pausas removidas'} (−${fmtLen(total)}). Ctrl+Z desfaz.`,
       0,
     );
+  }
+
+  // ---------------------------------------------------------------- marks ("errei") and hesitations
+
+  // Output position of a source time; inside a removed span, the next kept frame.
+  outNear(src) {
+    for (const it of this.seq) {
+      if (it.t !== 's') continue;
+      if (src < it.a) return it.o0;
+      if (src < it.b) return it.o0 + (src - it.a);
+    }
+    return this.outDur;
+  }
+
+  // M while editing (or "Errei" / Alt+Shift+M while recording).
+  addMarker() {
+    const src = this.srcOf(this.t);
+    if (src == null) return;
+    this.markers = [...this.markers.filter((m) => Math.abs(m - src) > 0.3), src].sort((a, b) => a - b);
+    this.toast('Marca adicionada. N vai para a próxima.', 'ok', 1800);
+    this.renderAll();
+  }
+
+  // The take that went wrong: from the pause before the mark to the pause
+  // after it (where the retake starts), each cut in its middle.
+  takeAround(m) {
+    if (!this.wave) return [Math.max(0, m - 4), m];
+    const gaps = this.silences(0.35);
+    const before = [...gaps].reverse().find(([, e]) => e <= m - 0.4);
+    const after = gaps.find(([s]) => s >= m - 0.25);
+    const a = before && m - before[1] < 20 ? (before[0] + before[1]) / 2 : Math.max(0, m - 4);
+    const b = after && after[0] - m < 6 ? (after[0] + after[1]) / 2 : m;
+    return [this.snap(a), this.snap(Math.max(b, a + 0.2))];
+  }
+
+  // Everything to review, in output order: marks (with the take around them)
+  // and hesitations.
+  reviewItems() {
+    const items = [];
+    for (const m of this.markers) {
+      const o = this.outOfSrc(m);
+      if (o != null) items.push({ o, src: this.takeAround(m) });
+    }
+    for (const f of this.fillers || []) {
+      const o = this.outOfSrc((f[0] + f[1]) / 2);
+      if (o != null) items.push({ o, src: f });
+    }
+    return items.sort((x, y) => x.o - y.o);
+  }
+
+  // N / Shift+N: go to the next (previous) mark or hesitation and select it.
+  gotoNext(dir = 1) {
+    const list = this.reviewItems();
+    if (!list.length) {
+      this.toast('Nada para revisar. Marque erros ao gravar (Alt+Shift+M) ou aqui com M; ou procure vícios.', 'info', 5000);
+      return;
+    }
+    const here = this.sel ? (this.sel.a + this.sel.b) / 2 : this.t;
+    const next = dir > 0
+      ? list.find((x) => x.o > here + 0.05) || list[0]
+      : [...list].reverse().find((x) => x.o < here - 0.05) || list[list.length - 1];
+    this.selectSrc(next.src);
+  }
+
+  selectSrc([a, b]) {
+    const oa = this.outNear(a);
+    const ob = Math.max(oa + 1 / this.fps, this.outNear(b));
+    if (this.playing) this.pause();
+    this.sel = { a: this.snapOut(oa), b: this.snapOut(ob) };
+    this.focus = -1;
+    if (!this.fitMode && (this.xOf(oa) < 40 || this.xOf(ob) > this.viewW - 40)) this.scroller.scrollLeft = Math.max(0, oa * this.pps - this.viewW * 0.3);
+    this.seek(this.sel.a);
+    this.renderAll();
+  }
+
+  openFillerPop() {
+    if (this.waveState !== 'ready') {
+      this.toast(this.waveState === 'loading' ? 'Aguarde: analisando o áudio…' : 'Este vídeo não tem áudio.');
+      return;
+    }
+    this.pop.hidden = true;
+    this.syncPop.hidden = true;
+    this.candidates = null;
+    this.fillerPop.hidden = false;
+    this.renderFillerPop();
+  }
+
+  renderFillerPop() {
+    const sens = $('#cut-filler-sens');
+    sens.style.setProperty('--p', `${sens.value * 100}%`);
+    $('#cut-filler-val').textContent = sens.value < 0.34 ? 'Baixa' : sens.value < 0.67 ? 'Média' : 'Alta';
+    const n = (this.fillers || []).length;
+    const total = (this.fillers || []).reduce((s, [a, b]) => s + (b - a), 0);
+    $('#cut-filler-result').innerHTML = this.fillers == null
+      ? (this.sel ? 'Pronto para procurar sons parecidos com a seleção.' : 'Dica: selecione um “ééé” para procurar os parecidos.')
+      : n ? `<b>${n}</b> ${n === 1 ? 'trecho marcado' : 'trechos marcados'} em rosa · ${fmtLen(total)}` : 'Nada encontrado com essa sensibilidade.';
+    $('#cut-filler-like').disabled = !this.sel;
+    $('#cut-filler-apply').disabled = !n;
+  }
+
+  async findFillers(useExample) {
+    let example = null;
+    if (useExample) {
+      const a = this.sel && this.srcOf(this.sel.a);
+      const b = this.sel && this.srcOf(Math.max(this.sel.a, this.sel.b - 1e-3));
+      if (a == null || b == null || b - a < 0.12 || b - a > 5) {
+        this.toast('Selecione só o “ééé” (entre 0,1 e 5 segundos), dentro de um mesmo trecho.', 'info', 5000);
+        return;
+      }
+      example = [a, b];
+    }
+    if (!this.timbre) {
+      $('#cut-filler-result').textContent = 'Analisando o timbre da voz…';
+      const project = this.p;
+      const buf = await this.api.media.timbre(project.path).catch(() => null);
+      if (this.p !== project) return;
+      if (!buf) { $('#cut-filler-result').textContent = 'Não foi possível analisar o áudio.'; return; }
+      this.timbre = analyzeTimbre(this.wave, new Float32Array(buf));
+    }
+    this.fillerExample = example;
+    const found = findHesitations(this.timbre, { example, sensitivity: Number($('#cut-filler-sens').value) });
+    this.fillers = found
+      .map(([a, b]) => [this.snap(a), this.snap(Math.min(b, this.duration))])
+      .filter(([a, b]) => !this.removed.some(([x, y]) => a < y && b > x));
+    this.sel = null;
+    this.renderFillerPop();
+    this.renderAll();
+  }
+
+  removeFillers() {
+    const list = this.fillers || [];
+    if (!list.length) return;
+    const total = list.reduce((s, [a, b]) => s + (b - a), 0);
+    this.fillers = null;
+    this.closePops();
+    this.apply({ removed: [...this.removed, ...list], inserts: this.inserts },
+      `${list.length} ${list.length === 1 ? 'hesitação removida' : 'hesitações removidas'} (−${fmtLen(total)}). Ctrl+Z desfaz.`, this.t);
+  }
+
+  // Selection edges stick to the quietest point nearby (between words), so a
+  // cut rarely clips a syllable. Hold Alt to place them freely.
+  snapQuiet(t) {
+    const o = this.snapOut(t);
+    if (!this.db || this.waveState !== 'ready') return o;
+    const it = this.seq[this.itemIndexAt(o)];
+    if (!it || it.t !== 's') return o;
+    const src = it.a + (o - it.o0);
+    const reach = Math.min(0.12, 10 / this.pps);
+    const i0 = Math.max(0, Math.floor(Math.max(it.a, src - reach) / BIN));
+    const i1 = Math.min(this.db.length - 1, Math.floor(Math.min(it.b, src + reach) / BIN));
+    let best = -1;
+    let low = Infinity;
+    for (let i = i0; i <= i1; i++) if (this.db[i] < low) { low = this.db[i]; best = i; }
+    if (best < 0 || low > this.levels().thr) return o;
+    return this.snapOut(it.o0 + clamp((best + 0.5) * BIN - it.a, 0, it.b - it.a));
   }
 
   // ---------------------------------------------------------------- playback (two players in turns)
@@ -617,7 +831,7 @@ export class Cutter {
     if (it) {
       if (it.t === 's') {
         const v = this.active;
-        v.currentTime = this.vt(it.a + clamp(this.t - it.o0, 0, it.b - it.a));
+        this.seekVideo(v, this.vt(it.a + clamp(this.t - it.o0, 0, it.b - it.a)));
         this.show(v);
         if (this.playing) {
           this.clip.pause();
@@ -639,6 +853,14 @@ export class Cutter {
     }
     this.renderTime();
     this.requestDraw(false);
+  }
+
+  // While a seek is running only the latest target is kept, so dragging over
+  // the timeline shows frames continuously instead of queueing every move.
+  seekVideo(v, t) {
+    if (v.seeking) { v.nextTime = t; return; }
+    v.nextTime = null;
+    v.currentTime = t;
   }
 
   togglePlay() {
@@ -909,6 +1131,14 @@ export class Cutter {
     this.scroller.addEventListener('scroll', () => this.onScroll());
     new ResizeObserver(() => { if (this.isOpen) this.resize(); }).observe(this.scroller);
     for (const v of [...this.players, this.clip]) v.addEventListener('click', () => this.togglePlay());
+    for (const v of this.players) {
+      v.addEventListener('seeked', () => {
+        if (v.nextTime == null) return;
+        const t = v.nextTime;
+        v.nextTime = null;
+        v.currentTime = t;
+      });
+    }
 
     const c = this.scroller;
     c.addEventListener('pointerdown', (e) => this.down(e));
@@ -918,22 +1148,23 @@ export class Cutter {
     c.addEventListener('pointerleave', () => { if (!this.drag) { this.hover = null; this.hoverBox.hidden = true; this.requestDraw(); } });
     c.addEventListener('wheel', (e) => {
       if (e.ctrlKey) {
+        // many wheel events arrive per frame: zoom once per frame
         e.preventDefault();
-        this.zoomAt(Math.exp(-e.deltaY * 0.002), this.local(e).x);
+        this.zoomBy = (this.zoomBy || 1) * Math.exp(-e.deltaY * 0.002);
+        this.zoomX = this.local(e).x;
+        if (!this.zoomQueued) {
+          this.zoomQueued = true;
+          requestAnimationFrame(() => {
+            this.zoomQueued = false;
+            this.zoomAt(this.zoomBy, this.zoomX);
+            this.zoomBy = 1;
+          });
+        }
       } else if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && !this.fitMode) {
         e.preventDefault();
         c.scrollLeft += e.deltaY;
       }
     }, { passive: false });
-
-    this.thumbVideo.addEventListener('seeked', () => {
-      this.thumbCanvas.getContext('2d').drawImage(this.thumbVideo, 0, 0, this.thumbCanvas.width, this.thumbCanvas.height);
-      if (this.pendingThumb != null) {
-        const t = this.pendingThumb;
-        this.pendingThumb = null;
-        this.thumbVideo.currentTime = t;
-      }
-    });
 
     this.bubble.addEventListener('pointerdown', (e) => e.stopPropagation());
     this.bubble.addEventListener('click', (e) => {
@@ -968,6 +1199,21 @@ export class Cutter {
     $('#cut-transition').addEventListener('click', () => this.transitionAtPlayhead());
     $('#cut-pauses').addEventListener('click', () => (this.pop.hidden ? this.openPausePop() : this.closePops()));
     $('#cut-pause-min').addEventListener('input', () => this.updatePop());
+    $('#cut-pause-pad').addEventListener('input', () => this.updatePop());
+    try {
+      const saved = JSON.parse(localStorage.getItem('pauses') || 'null');
+      if (saved) { $('#cut-pause-min').value = saved.min; $('#cut-pause-pad').value = saved.pad; }
+    } catch { /* private storage */ }
+    $('#cut-fillers').addEventListener('click', () => (this.fillerPop.hidden ? this.openFillerPop() : this.closePops()));
+    $('#cut-filler-sens').addEventListener('input', () => {
+      if (this.fillers) this.findFillers(!!this.fillerExample);
+      else this.renderFillerPop();
+    });
+    $('#cut-filler-auto').addEventListener('click', () => this.findFillers(false));
+    $('#cut-filler-like').addEventListener('click', () => this.findFillers(true));
+    $('#cut-filler-apply').addEventListener('click', () => this.removeFillers());
+    $('#cut-filler-clear').addEventListener('click', () => { this.fillers = null; this.fillerExample = null; this.closePops(); this.renderAll(); });
+    $('#cut-marks').addEventListener('click', () => this.gotoNext(1));
     $('#cut-pause-apply').addEventListener('click', () => this.applyPauses());
     $('#cut-pause-cancel').addEventListener('click', () => this.closePops());
     $('#cut-undo').addEventListener('click', () => this.undo());
@@ -1029,7 +1275,7 @@ export class Cutter {
     if (d.mode === 'scrub') {
       this.seek(t);
     } else if (d.mode === 'edge') {
-      const v = this.snapOut(t);
+      const v = e.altKey ? this.snapOut(t) : this.snapQuiet(t);
       if (d.edge === 'a') this.sel.a = v;
       else this.sel.b = v;
       if (this.sel.a > this.sel.b) {
@@ -1040,7 +1286,7 @@ export class Cutter {
     } else if (d.mode === 'select') {
       if (!d.moved && Math.abs(x - d.startX) < 4) return;
       d.moved = true;
-      const v = this.snapOut(t);
+      const v = e.altKey ? this.snapOut(t) : this.snapQuiet(t);
       this.sel = { a: Math.min(d.anchor, v), b: Math.max(d.anchor, v) };
       this.focus = -1;
       if (this.playing) this.pause();
@@ -1058,6 +1304,10 @@ export class Cutter {
       const { x } = this.local(e);
       this.sel = null;
       this.focus = this.seamAt(x);
+      // a click on a hesitation (pink) selects it
+      const src = this.focus < 0 ? this.srcOf(this.tOf(x)) : null;
+      const hit = src != null && (this.fillers || []).find(([a, b]) => src >= a && src <= b);
+      if (hit) { this.selectSrc(hit); return; }
       this.seek(this.focus >= 0 ? this.seams[this.focus].o : this.tOf(x));
     } else if (this.sel && this.sel.b - this.sel.a < 1 / this.fps) {
       this.sel = null;
@@ -1093,16 +1343,29 @@ export class Cutter {
     else if (!e.ctrlKey && lower === 'q') this.removeBefore();
     else if (!e.ctrlKey && lower === 'w') this.removeAfter();
     else if (!e.ctrlKey && lower === 't') this.transitionAtPlayhead();
+    else if (!e.ctrlKey && lower === 'm') this.addMarker();
+    else if (!e.ctrlKey && lower === 'n') this.gotoNext(e.shiftKey ? -1 : 1);
+    else if (!e.ctrlKey && (k === '+' || k === '=')) this.zoomAt(1.6, this.xOf(this.t));
+    else if (!e.ctrlKey && k === '-') this.zoomAt(1 / 1.6, this.xOf(this.t));
+    else if (!e.ctrlKey && k === '0') this.setPps(this.fitPps(), 0);
+    else if (!e.ctrlKey && lower === 'z' && this.sel) this.zoomToSel();
+    else if (k === 'Enter' && this.seams[this.focus]) { this.seek(Math.max(0, this.seams[this.focus].o - 2)); this.play(); }
     else if (!e.ctrlKey && lower === 'i') this.markSel('a');
     else if (!e.ctrlKey && lower === 'o') this.markSel('b');
     else if (k === 'Escape') {
-      if (!this.pop.hidden || !this.syncPop.hidden) this.closePops();
+      if (!this.pop.hidden || !this.syncPop.hidden || !this.fillerPop.hidden) this.closePops();
       else { this.sel = null; this.focus = -1; this.renderAll(); }
     } else handled = false;
     if (handled) {
       e.preventDefault();
       e.stopImmediatePropagation();
     }
+  }
+
+  zoomToSel() {
+    const len = this.sel.b - this.sel.a;
+    const pps = clamp((this.viewW * 0.8) / Math.max(len, 0.2), this.fitPps(), MAX_PPS);
+    this.setPps(pps, Math.max(0, (this.sel.a - len * 0.125) * pps));
   }
 
   markSel(edge) {
@@ -1122,11 +1385,24 @@ export class Cutter {
     box.style.left = `${clamp(x - w / 2, 0, this.viewW - w)}px`;
     const src = this.srcOf(t);
     $('#cut-hover-time').textContent = src == null ? `${fmt(t)} · transição` : fmt(t);
-    if (src == null || this.playing) return; // seeking a second decoder while playing costs frames
-    const now = performance.now();
-    if (this.thumbVideo.seeking || now - (this.lastThumb || 0) < 90) { this.pendingThumb = this.vt(src); return; }
-    this.lastThumb = now;
-    this.thumbVideo.currentTime = this.vt(src);
+    const cv = this.thumbCanvas;
+    const g = cv.getContext('2d');
+    const th = this.thumbs;
+    g.fillStyle = '#16191f';
+    g.fillRect(0, 0, cv.width, cv.height);
+    if (src == null || !th || !th.sheets.length) return;
+    const idx = Math.min(Math.floor(this.vt(src) / th.interval), th.sheets.length * 100 - 1);
+    const sheet = Math.floor(idx / 100);
+    const cell = idx % 100;
+    const img = this.sheetImgs[sheet] || (this.sheetImgs[sheet] = Object.assign(new Image(), { src: th.sheets[sheet] }));
+    if (!img.complete) {
+      img.onload = () => { if (this.hover) this.showThumb(this.hover.x, this.hover.t); };
+      return;
+    }
+    const k = Math.min(cv.width / th.w, cv.height / th.h);
+    const dw = th.w * k;
+    const dh = th.h * k;
+    g.drawImage(img, (cell % 10) * th.w, Math.floor(cell / 10) * th.h, th.w, th.h, (cv.width - dw) / 2, (cv.height - dh) / 2, dw, dh);
   }
 
   // ---------------------------------------------------------------- actions
@@ -1148,6 +1424,7 @@ export class Cutter {
       removed: this.removed,
       inserts: this.inserts,
       audioDelay: this.audioDelay,
+      markers: this.markers,
       title: this.title(),
       intro: this.useIntro ? this.intro : null,
       transition: this.seq.some((it) => it.t === 'x') ? this.trans : null,
@@ -1158,7 +1435,7 @@ export class Cutter {
   async leave() {
     // Recordings keep their edits as a draft: nothing to lose, no question asked.
     if (this.p.folder) {
-      await this.api.saveProject(this.p.folder, { removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, title: this.title() }).catch(() => {});
+      await this.api.saveProject(this.p.folder, { removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, title: this.title() }).catch(() => {});
       this.close();
       this.onClose('draft');
       return;
@@ -1201,6 +1478,11 @@ export class Cutter {
     $('#cut-undo').disabled = !this.history.length;
     $('#cut-redo').disabled = !this.future.length;
     $('#cut-transition').classList.toggle('muted', !this.trans);
+    const marks = this.markers.filter((m) => this.outOfSrc(m) != null).length;
+    $('#cut-marks-n').textContent = marks ? String(marks) : '';
+    $('#cut-marks').title = marks
+      ? `${marks} ${marks === 1 ? 'erro marcado' : 'erros marcados'}: N vai para o próximo e seleciona a tentativa errada`
+      : 'Erros marcados: aperte Alt+Shift+M ao gravar (ou M aqui) quando errar; N vai para o próximo';
     this.requestDraw();
   }
 
@@ -1374,9 +1656,15 @@ export class Cutter {
     ctx.roundRect(0, top, W, th, 8);
     ctx.fill();
 
-    // pieces: waveform (mapped back to the source audio) and transition blocks
+    // pieces: waveform (mapped back to the source audio) and transition blocks.
+    // The waveform is built in whole device pixels: with display scaling
+    // (110%, 125%...) fractional bars are anti-aliased one by one, which made
+    // every redraw take tens of milliseconds.
     const wave = new Path2D();
     const db = this.db;
+    const dpr = ctx.getTransform().a;
+    const midD = Math.round(mid * dpr);
+    const maxH = (th / 2 - 6) * dpr;
     for (const it of this.seq) {
       const x0 = Math.max(0, Math.floor((it.o0 - v0) * pps));
       const x1 = Math.min(W, Math.ceil((it.o1 - v0) * pps));
@@ -1394,18 +1682,22 @@ export class Cutter {
         continue;
       }
       if (this.waveState !== 'ready') continue;
-      for (let x = x0; x < x1; x++) {
-        const s0 = it.a + (v0 + x / pps - it.o0);
+      const step = 1 / (pps * dpr); // seconds per device pixel
+      for (let X = Math.round(x0 * dpr); X < Math.round(x1 * dpr); X++) {
+        const s0 = it.a + (v0 + X / dpr / pps - it.o0);
         const i0 = Math.floor(s0 / BIN);
-        const i1 = Math.max(i0 + 1, Math.ceil((s0 + 1 / pps) / BIN));
+        const i1 = Math.max(i0 + 1, Math.ceil((s0 + step) / BIN));
         let peak = -200;
         for (let i = i0; i < i1 && i < db.length; i++) if (db[i] > peak) peak = db[i];
-        const h = Math.max(1, clamp((peak + 54) / 54, 0, 1) * (th / 2 - 6));
-        wave.rect(x, mid - h, 1, h * 2);
+        const h = Math.max(1, Math.round(clamp((peak + 54) / 54, 0, 1) * maxH));
+        wave.rect(X, midD - h, 1, h * 2);
       }
     }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#8b90ff';
     ctx.fill(wave);
+    ctx.restore();
     if (this.waveState !== 'ready') {
       ctx.fillStyle = '#9aa1b1';
       ctx.font = `12px ${font}`;
@@ -1425,6 +1717,37 @@ export class Cutter {
         ctx.fillStyle = '#f5b84a';
         ctx.fillRect(x0, top, Math.max(1, x1 - x0), 3);
       }
+    }
+
+    // hesitations found ("ééé"), in pink
+    if (this.fillers) {
+      for (const [a, b] of this.fillers) {
+        const o = this.outOfSrc(a);
+        if (o == null) continue;
+        const x0 = (o - v0) * pps;
+        const x1 = (o + (b - a) - v0) * pps;
+        if (x1 < 0 || x0 > W) continue;
+        ctx.fillStyle = 'rgba(255,92,200,0.26)';
+        ctx.fillRect(x0, top, Math.max(2, x1 - x0), th);
+        ctx.fillStyle = '#ff5cc8';
+        ctx.fillRect(x0, top + th - 3, Math.max(2, x1 - x0), 3);
+      }
+    }
+
+    // marks made while recording ("errei"): amber flags
+    for (const m of this.markers) {
+      const o = this.outOfSrc(m);
+      if (o == null) continue;
+      const x = Math.round((o - v0) * pps);
+      if (x < -10 || x > W + 10) continue;
+      ctx.fillStyle = '#f5b84a';
+      ctx.fillRect(x, top, 2, th);
+      ctx.beginPath();
+      ctx.moveTo(x + 2, top);
+      ctx.lineTo(x + 12, top + 5);
+      ctx.lineTo(x + 2, top + 10);
+      ctx.closePath();
+      ctx.fill();
     }
 
     // seams: where something was cut (red) or a transition was inserted (blue)

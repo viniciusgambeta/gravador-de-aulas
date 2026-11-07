@@ -37,6 +37,7 @@ npm install
 npm start                         # roda o app
 node scripts/export-defaults.js   # usa as configurações deste PC como padrão da equipe
 npm run dist                      # gera o instalador em dist/
+npm run dist:beta                 # instalador beta, que convive com a versão instalada
 ```
 
 `build/defaults/` guarda os padrões que vão no instalador (layouts, preferências e as mídias de intro/transição/logo). As mídias não ficam no repositório: rode `node scripts/export-defaults.js` no PC com as configurações desejadas antes de gerar o instalador.

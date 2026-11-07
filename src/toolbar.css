@@ -94,3 +94,7 @@ button { font: inherit; color: inherit; }
 .vertical .lay .mini { width: 12px; height: 21px; }
 
 .warn-pill { -webkit-app-region: no-drag; padding: 5px 10px; border-radius: 999px; background: rgba(255, 59, 85, .18); color: #ff8b9b; font: 600 12px var(--font); white-space: nowrap; }
+
+.b.mark span:empty { display: none; }
+.b.mark span { font-size: 12px; font-weight: 700; margin-left: 2px; }
+.b.mark.flash { background: #f5b84a; color: #1a1300; transition: none; }

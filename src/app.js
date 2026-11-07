@@ -18,6 +18,7 @@ hydrateIcons();
 // ================================================================== state
 
 const info = await api.info();
+if (info.channel === 'beta') $('.brand-name').insertAdjacentHTML('beforeend', ' <span class="beta-pill">Beta</span>');
 const saved = await api.getSettings();
 
 // The recording itself is a high-bitrate master (temporary); the size of the
@@ -49,6 +50,8 @@ const prefs = {
   transitionV: null, // vertical
   audioDelay: 100, // ms: delay assumed for a camera that was never calibrated
   syncByCamera: {}, // camera label -> measured delay (ms), from the clap test
+  camAdjust: {}, // camera label -> { bright, contrast, sat (%), exp (camera exposure step) }
+  minimizeOnRecord: false,
   logo: null, // watermark image { path, url, name, width, height }
   logoOn: true,
   logoPos: 'tr',
@@ -824,6 +827,7 @@ function micName(id) {
 
 let camToken = 0;
 async function setCamera(id) {
+  if (info.test) id = null; // automated tests never touch the real devices
   const token = ++camToken;
   S.cameraId = id || '';
   persist();
@@ -858,6 +862,52 @@ async function setCamera(id) {
   renderLayers();
   editor.render();
   applySync();
+  applyCamAdjust();
+}
+
+// ---------------------------------------------------------------- camera image
+// Brightness, contrast and color are applied to the picture as it is drawn
+// (any camera). When the camera itself offers exposure compensation, that is
+// used too: it brightens with less noise than a digital boost.
+
+const CAM_DEFAULT = { bright: 100, contrast: 100, sat: 100, exp: null };
+const camAdjust = () => ({ ...CAM_DEFAULT, ...(prefs.camAdjust[cameraKey()] || {}) });
+
+function applyCamAdjust() {
+  const adj = camAdjust();
+  const css = adj.bright === 100 && adj.contrast === 100 && adj.sat === 100
+    ? 'none' : `brightness(${adj.bright / 100}) contrast(${adj.contrast / 100}) saturate(${adj.sat / 100})`;
+  compositor.setFilter('camera', css);
+  $('#cam-video').style.filter = css === 'none' ? '' : css;
+  const track = feeds.camera && feeds.camera.track;
+  const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+  const ec = caps.exposureCompensation;
+  const row = $('#cam-exp-row');
+  row.hidden = !ec || !(ec.max > ec.min);
+  $('#cam-exp-note').textContent = row.hidden && track ? 'Esta câmera não deixa ajustar a exposição; brilho e contraste são aplicados na imagem.' : '';
+  if (!row.hidden) {
+    const input = $('#cam-exp');
+    Object.assign(input, { min: ec.min, max: ec.max, step: ec.step || (ec.max - ec.min) / 20 });
+    const value = adj.exp ?? (track.getSettings().exposureCompensation ?? 0);
+    input.value = value;
+    $('#cam-exp-val').textContent = Number(value).toFixed(1).replace('.', ',');
+    if (adj.exp != null) track.applyConstraints({ advanced: [{ exposureMode: 'continuous', exposureCompensation: adj.exp }] }).catch(() => {});
+  }
+  for (const [id, key] of [['cam-bright', 'bright'], ['cam-contrast', 'contrast'], ['cam-sat', 'sat']]) {
+    $(`#${id}`).value = adj[key];
+    $(`#${id}-val`).textContent = `${adj[key]}%`;
+  }
+  for (const el of $$('#cam-adjust input[type=range]')) setRangeFill(el);
+  const changed = css !== 'none' || adj.exp != null;
+  $('#cam-adjust-state').textContent = changed ? '· ajustada' : '';
+}
+
+function setCamAdjust(patch) {
+  const key = cameraKey();
+  if (!key) return;
+  prefs.camAdjust = { ...prefs.camAdjust, [key]: { ...camAdjust(), ...patch } };
+  persist();
+  applyCamAdjust();
 }
 
 // ---------------------------------------------------------------- lip sync
@@ -958,6 +1008,7 @@ async function runCalibration() {
 
 let micToken = 0;
 async function setMic(id) {
+  if (info.test) id = null; // automated tests never touch the real devices
   const token = ++micToken;
   S.micId = id || '';
   persist();
@@ -989,6 +1040,7 @@ async function setMic(id) {
 
 let screenToken = 0;
 async function setScreen(src) {
+  if (info.test) src = null; // automated tests never touch the real devices
   const token = ++screenToken;
   S.screen = src ? {
     id: src.id, name: src.name, type: src.type, displayId: src.displayId, width: src.width, height: src.height,
@@ -1494,6 +1546,15 @@ function bindSources() {
   });
   $('#cam-select').addEventListener('change', (e) => setCamera(e.target.value).then(renderSourcesHint));
   $('#mic-select').addEventListener('change', (e) => setMic(e.target.value));
+  for (const [id, key] of [['cam-bright', 'bright'], ['cam-contrast', 'contrast'], ['cam-sat', 'sat']]) {
+    $(`#${id}`).addEventListener('input', (e) => setCamAdjust({ [key]: Number(e.target.value) }));
+  }
+  $('#cam-exp').addEventListener('input', (e) => setCamAdjust({ exp: Number(e.target.value) }));
+  $('#cam-adjust-reset').addEventListener('click', () => {
+    const track = feeds.camera && feeds.camera.track;
+    if (track && camAdjust().exp != null) track.applyConstraints({ advanced: [{ exposureMode: 'continuous', exposureCompensation: 0 }] }).catch(() => {});
+    setCamAdjust({ ...CAM_DEFAULT });
+  });
   $('#mic-gain').addEventListener('input', (e) => {
     prefs.micGain = Number(e.target.value) / 100;
     mixer.setMicGain(prefs.micGain);
@@ -1524,6 +1585,7 @@ function renderSettings() {
   segOn('#set-countdown', prefs.countdown);
   $$('#set-fps button').forEach((b) => { b.disabled = R.state !== 'idle'; });
   $('#set-mirror').checked = prefs.mirror;
+  $('#set-minimize').checked = prefs.minimizeOnRecord;
   applySync();
   $('#set-editor').checked = prefs.openEditor;
   $('#set-level').checked = prefs.levelAudio;
@@ -1635,6 +1697,7 @@ function bindSettings() {
   });
   $('#set-mirror').addEventListener('change', (e) => setMirror(e.target.checked));
   $('#set-sync-cal').addEventListener('click', openCalibration);
+  $('#set-minimize').addEventListener('change', (e) => { prefs.minimizeOnRecord = e.target.checked; persist(); });
   $('#sync-start').addEventListener('click', runCalibration);
   $('#set-editor').addEventListener('change', (e) => { prefs.openEditor = e.target.checked; persist(); });
   $('#set-level').addEventListener('change', (e) => { prefs.levelAudio = e.target.checked; persist(); });
@@ -1838,12 +1901,14 @@ const busyElsewhere = () => cutter.isOpen || !$('#export-overlay').hidden;
 
 function makeRecorder(key, stream, mime) {
   const mult = prefs.fps > 30 ? 1.5 : 1;
-  const recorder = new MediaRecorder(stream, {
-    mimeType: mime,
-    videoBitsPerSecond: Math.round(RAW_BPS[key] * mult),
-    audioBitsPerSecond: 192000,
-    videoKeyFrameIntervalDuration: 2000,
-  });
+  const recorder = new MediaRecorder(stream, key === 'preview'
+    ? { mimeType: mime, videoBitsPerSecond: 800000, videoKeyFrameIntervalDuration: 500 }
+    : {
+      mimeType: mime,
+      videoBitsPerSecond: Math.round(RAW_BPS[key] * mult),
+      audioBitsPerSecond: 192000,
+      videoKeyFrameIntervalDuration: 2000,
+    });
   R.chains[key] = Promise.resolve();
   recorder.ondataavailable = (e) => {
     if (!e.data || !e.data.size) return;
@@ -1892,7 +1957,8 @@ async function startRecording() {
     : [];
   const ext = mime.startsWith('video/mp4') ? '.mp4' : mime.includes('matroska') ? '.mkv' : '.webm';
   try {
-    R.file = await api.rec.prepare({ outDir: prefs.outDir, ext, tracks });
+    const preview = 'MediaStreamTrackGenerator' in window ? ['preview'] : [];
+    R.file = await api.rec.prepare({ outDir: prefs.outDir, ext, tracks: [...tracks, ...preview] });
   } catch (err) {
     R.state = 'idle';
     setRecUI();
@@ -1918,6 +1984,12 @@ async function startRecording() {
   R.clones = [];
   const videoTrack = compositor.startOutput(prefs.fps);
   R.recorders.main = makeRecorder('main', new MediaStream([videoTrack, mixer.track]), mime);
+  R.markers = [];
+  // Light copy for the editor; optional, it never gets in the recording's way.
+  try {
+    const small = compositor.startPreviewOutput();
+    if (small) R.recorders.preview = makeRecorder('preview', new MediaStream([small]), mime.replace(/,\s*(mp4a[^,;]*|opus)/i, ''));
+  } catch { /* the editor makes one later */ }
   // Separate files: the raw camera and screen, each with the same audio mix.
   for (const key of tracks) {
     const clone = feeds[key].track.clone();
@@ -1939,6 +2011,14 @@ function beginRecording() {
   R.state = 'recording';
   setRecUI();
   api.ui.recordingStarted({ layouts: barLayouts(), active: activeIndex(), orientation: S.orientation });
+  sendBarStatus();
+}
+
+// "Errei": marks the moment in the recording. The editor lists the marks and
+// suggests cutting the take that went wrong.
+function markMistake() {
+  if (R.state !== 'recording' || !R.startedAt) return;
+  R.markers.push(Math.round(elapsed() / 10) / 100);
   sendBarStatus();
 }
 
@@ -2003,7 +2083,7 @@ async function stopRecording({ discard = false } = {}) {
       const d = DIMS[R.orientation];
       const res = await api.rec.finish({
         mime: R.mime,
-        meta: { orientation: R.orientation, width: d.w, height: d.h, fps: prefs.fps, stereo: R.stereo, screenCrop: activeCrop(), syncMs: R.syncMs },
+        meta: { orientation: R.orientation, width: d.w, height: d.h, fps: prefs.fps, stereo: R.stereo, screenCrop: activeCrop(), syncMs: R.syncMs, markers: R.markers },
       });
       if (res.warning) toast(res.warning, 'error', 9000);
       project = {
@@ -2016,6 +2096,7 @@ async function stopRecording({ discard = false } = {}) {
         duration: res.duration || duration / 1000,
         removed: [],
         audioDelay: 0, // already in sync: the voice was delayed while recording
+        markers: R.markers || [],
         introApplied: false,
       };
       gallery.markStale();
@@ -2065,6 +2146,7 @@ function sendBarStatus() {
     orientation: S.orientation,
     micOn: !!streams.mic,
     micWarn: !!R.micWarn,
+    marks: (R.markers || []).length,
   });
 }
 
@@ -2083,7 +2165,7 @@ const PHASE_LABEL = {
   screen: () => 'Comprimindo o arquivo da tela…',
 };
 
-async function exportProject(project, { seq, removed, inserts, audioDelay, intro, transition, title }) {
+async function exportProject(project, { seq, removed, inserts, audioDelay, intro, transition, title, markers }) {
   EXP.start = 0;
   EXP.intro = !!intro;
   EXP.tracks = (project.tracks || []).length;
@@ -2103,6 +2185,7 @@ async function exportProject(project, { seq, removed, inserts, audioDelay, intro
       removed: removed || [],
       screenCrop: project.screenCrop || null,
       inserts: inserts || [],
+      markers: markers || project.markers || [],
       audioDelay: Number.isFinite(audioDelay) ? audioDelay : prefs.audioDelay,
       intro,
       transition: transition || null,
@@ -2248,6 +2331,8 @@ function editItem(item) {
     screenCrop: e.screenCrop || null,
     inserts: e.inserts || [],
     audioDelay: Number.isFinite(e.audioDelay) ? e.audioDelay : undefined,
+    preview: e.preview || null,
+    markers: e.markers || [],
     tracks: e.tracks,
     stereo: item.stereo,
     hasAudio: item.hasAudio,
@@ -2510,6 +2595,8 @@ function bindRecordingEvents() {
       stopRecording();
     } else if (name === 'pause') {
       togglePause();
+    } else if (name === 'mark') {
+      markMistake();
     } else if (name.startsWith('layout:')) {
       const l = layouts()[Number(name.split(':')[1])];
       if (l) setActiveLayout(l.id);
@@ -2520,6 +2607,7 @@ function bindRecordingEvents() {
     if (a.type === 'pause' || a.type === 'resume') togglePause();
     else if (a.type === 'stop') stopRecording();
     else if (a.type === 'discard') stopRecording({ discard: true });
+    else if (a.type === 'mark') markMistake();
     else if (a.type === 'layout') {
       const l = layouts()[a.index];
       if (l) setActiveLayout(l.id);

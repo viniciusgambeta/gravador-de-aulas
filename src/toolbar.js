@@ -131,6 +131,14 @@ api.bar.onStatus((s) => {
   const warn = !!s.micWarn;
   if ($('#mic-warn').hidden === warn) { $('#mic-warn').hidden = !warn; fitWindow(); }
   if (s.layouts) renderLayouts(s.layouts, s.active);
+  const n = s.marks || 0;
+  if (String(n || '') !== $('#mark-n').textContent) {
+    $('#mark-n').textContent = n || '';
+    const b = $('#b-mark');
+    b.classList.add('flash');
+    setTimeout(() => b.classList.remove('flash'), 350);
+    fitWindow();
+  }
 });
 
 $('#layouts').addEventListener('click', (e) => {
@@ -139,6 +147,7 @@ $('#layouts').addEventListener('click', (e) => {
 });
 $('#b-pause').addEventListener('click', () => api.bar.action({ type: paused ? 'resume' : 'pause' }));
 $('#b-stop').addEventListener('click', () => api.bar.action({ type: 'stop' }));
+$('#b-mark').addEventListener('click', () => api.bar.action({ type: 'mark' }));
 $('#b-studio').addEventListener('click', () => api.bar.openStudio());
 $('#b-script').addEventListener('click', () => api.bar.script());
 $('#b-discard').addEventListener('click', (e) => {

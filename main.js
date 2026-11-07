@@ -7,12 +7,19 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
 const { spawn } = require('child_process');
-const { pathToFileURL } = require('url');
+const { pathToFileURL, fileURLToPath } = require('url');
 const { Mde, publicState } = require('./mde');
+const PKG = require('./package.json');
+
+// 'stable' is the installed app; a 'beta' build installs side by side with it
+// (own name, settings and temp files) and 'dev' is `npm start`.
+const CHANNEL = app.isPackaged ? (PKG.channel || 'stable') : 'dev';
+const STABLE_NAME = 'Gravador de Aulas';
+const tmpPath = (name) => path.join(os.tmpdir(), CHANNEL === 'stable' ? name : `${name}-${CHANNEL}`);
 
 const MDE_DEFAULT_URL = 'https://wzdnpbinsxcbdosyaksz.supabase.co/functions/v1/lesson-upload-api';
 
-app.setAppUserModelId('com.agenciadebolso.gravadordeaulas');
+app.setAppUserModelId(`com.agenciadebolso.gravadordeaulas${CHANNEL === 'stable' ? '' : `.${CHANNEL}`}`);
 // The level meters and the audio mix must run before the user clicks anything.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 // Chromium's "window is covered" detection sometimes misfires (multi-monitor,
@@ -67,7 +74,7 @@ function createMainWindow() {
     minHeight: 700,
     show: false,
     backgroundColor: '#0c0d11',
-    title: 'Gravador de Aulas',
+    title: PKG.productName,
     icon: ICON,
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#0c0d11', symbolColor: '#a9afbd', height: 44 },
@@ -83,6 +90,17 @@ function createMainWindow() {
   mainWin.removeMenu();
   mainWin.loadFile(path.join(__dirname, 'src', 'index.html'));
   mainWin.once('ready-to-show', () => {
+    if (CHANNEL === 'dev' && process.env.GRAVADOR_OFFSCREEN) {
+      // automated tests: a normal, painting window that is invisible, takes
+      // no focus and lets every click through
+      mainWin.setBounds({ x: 0, y: 0, width: 1600, height: 900 });
+      mainWin.setOpacity(0);
+      mainWin.setIgnoreMouseEvents(true);
+      mainWin.setFocusable(false);
+      mainWin.setSkipTaskbar(true);
+      mainWin.showInactive();
+      return;
+    }
     mainWin.maximize();
     mainWin.show();
   });
@@ -104,6 +122,9 @@ function createMainWindow() {
       sendMain('hotkey', 'stop');
     }
   });
+
+  mainWin.on('focus', syncShortcuts);
+  mainWin.on('blur', syncShortcuts);
 
   mainWin.on('closed', () => {
     mainWin = null;
@@ -196,15 +217,25 @@ function hideBar() {
 const SHORTCUTS = [
   ['Alt+Shift+R', 'record'],
   ['Alt+Shift+P', 'pause'],
+  ['Alt+Shift+M', 'mark'],
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [`Alt+Shift+${n}`, `layout:${n - 1}`]),
 ];
 
 function registerShortcuts() {
   for (const [accel, name] of SHORTCUTS) {
+    if (globalShortcut.isRegistered(accel)) continue;
     try {
       globalShortcut.register(accel, () => sendMain('hotkey', name));
     } catch { /* another app owns it; the in-app buttons still work */ }
   }
+}
+
+// A beta/dev copy must not take the installed app's shortcuts: it holds them
+// only while its window is focused or it is recording.
+function syncShortcuts() {
+  if (CHANNEL === 'stable') return;
+  if (recording || (mainWin && !mainWin.isDestroyed() && mainWin.isFocused())) registerShortcuts();
+  else globalShortcut.unregisterAll();
 }
 
 // ---------------------------------------------------------------- recording files
@@ -235,9 +266,11 @@ function ffmpegPath() {
   return 'ffmpeg';
 }
 
-function runFfmpeg(args) {
+function runFfmpeg(args, { low = false } = {}) {
   return new Promise((resolve, reject) => {
     const proc = spawn(ffmpegPath(), args, { windowsHide: true });
+    // Background jobs (previews, thumbnails) must never slow down a recording.
+    if (low) try { os.setPriority(proc.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* exited */ }
     let err = '';
     proc.stderr.on('data', (d) => { err = (err + d.toString()).slice(-4000); });
     proc.on('error', reject);
@@ -281,127 +314,212 @@ function probe(file) {
   });
 }
 
-// RMS of the audio every 20 ms (mono, 8 kHz), for the editor's waveform and
-// pause detection.
+// ---------------------------------------------------------------- editor cache
+// Light preview video, waveform and thumbnails survive restarts (opening a
+// lesson again is instant); the least recently used go once the cap is passed.
+
+const CACHE_CAP = 6e9;
+const cacheDir = () => path.join(app.getPath('userData'), 'previas');
+
+async function cacheEntry(kind, file, ext) {
+  const st = await fsp.stat(file);
+  const hash = require('crypto').createHash('sha1').update(`${kind}|${file}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 16);
+  await fsp.mkdir(cacheDir(), { recursive: true });
+  const p = path.join(cacheDir(), `${hash}-${kind}${ext}`);
+  const now = new Date();
+  if (fs.existsSync(p)) fsp.utimes(p, now, now).catch(() => {}); // most recently used
+  return p;
+}
+
+async function trimCache() {
+  const dir = cacheDir();
+  const items = [];
+  for (const n of await fsp.readdir(dir).catch(() => [])) {
+    const p = path.join(dir, n);
+    const st = await fsp.stat(p).catch(() => null);
+    if (!st) continue;
+    if (n.includes('.part')) { await fsp.rm(p, { recursive: true, force: true }).catch(() => {}); continue; }
+    let size = st.size;
+    if (st.isDirectory()) {
+      for (const f of await fsp.readdir(p).catch(() => [])) size += (await fsp.stat(path.join(p, f)).catch(() => ({ size: 0 }))).size;
+    }
+    items.push({ p, size, t: st.mtimeMs });
+  }
+  let total = items.reduce((a, b) => a + b.size, 0);
+  for (const it of items.sort((a, b) => a.t - b.t)) {
+    if (total <= CACHE_CAP) break;
+    await fsp.rm(it.p, { recursive: true, force: true }).catch(() => {});
+    total -= it.size;
+  }
+}
+
+// One job per output at a time (opening the same lesson twice shares it).
+const jobs = new Map();
+function once(key, fn) {
+  if (!jobs.has(key)) jobs.set(key, fn().finally(() => jobs.delete(key)));
+  return jobs.get(key);
+}
+
+// kind: 'onda' (loudness) or 'timbre'; both come from the same pass.
+async function cachedAudio(file, kind) {
+  const out = { onda: await cacheEntry('onda', file, '.f32'), timbre: await cacheEntry('timbre', file, '.f32') };
+  if (fs.existsSync(out[kind])) {
+    const b = await fsp.readFile(out[kind]);
+    return b.buffer.slice(b.byteOffset, b.byteOffset + b.length);
+  }
+  const res = await once(out.onda, async () => {
+    const { rms, timbre } = await waveform(file);
+    for (const [k, buf] of [['onda', rms], ['timbre', timbre]]) {
+      await fsp.writeFile(`${out[k]}.part`, Buffer.from(buf));
+      await fsp.rename(`${out[k]}.part`, out[k]);
+    }
+    return { onda: rms, timbre };
+  });
+  return res[kind];
+}
+
+// Light copy for the editor's players: small, video only, a keyframe every
+// half second, so every seek takes a few milliseconds.
+async function proxyFor(file) {
+  const out = await cacheEntry('previa', file, '.mp4');
+  if (fs.existsSync(out)) return out;
+  return once(out, async () => {
+    const tmpOut = `${out}.part.mp4`;
+    await runFfmpeg(['-y', '-hide_banner', '-loglevel', 'error', '-hwaccel', 'auto', '-i', file, '-map', '0:v:0', '-an',
+      '-vf', "scale='if(gt(iw,ih),-2,480)':'if(gt(iw,ih),480,-2)':flags=fast_bilinear",
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'fastdecode', '-g', '15', '-keyint_min', '15', '-sc_threshold', '0', '-bf', '0',
+      '-crf', '30', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmpOut], { low: true });
+    await fsp.rename(tmpOut, out);
+    return out;
+  });
+}
+
+// Thumbnail sheets (10x10 per image) for the timeline's hover preview and
+// filmstrip: no second video decoder is needed while editing.
+async function thumbsFor(src, duration) {
+  const file = src.startsWith('file:') ? fileURLToPath(src) : src;
+  const dir = await cacheEntry('miniaturas', file, '');
+  const interval = Math.max(1, Math.ceil(duration / 3000));
+  const info = await probe(file);
+  const land = (info.width || 16) >= (info.height || 9);
+  const cw = land ? 160 : Math.round((160 * info.width) / info.height / 2) * 2;
+  const ch = land ? Math.round((160 * info.height) / info.width / 2) * 2 : 160;
+  const result = () => ({
+    interval, cols: 10, rows: 10, w: cw, h: ch,
+    sheets: fs.readdirSync(dir).filter((n) => n.endsWith('.jpg')).sort().map((n) => pathToFileURL(path.join(dir, n)).href),
+  });
+  if (fs.existsSync(path.join(dir, 'pronto'))) return result();
+  return once(dir, async () => {
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.mkdir(dir, { recursive: true });
+    await runFfmpeg(['-y', '-hide_banner', '-loglevel', 'error', '-skip_frame', 'nokey', '-i', file, '-map', '0:v:0', '-an',
+      '-vf', `fps=1/${interval},scale=${cw}:${ch}:flags=fast_bilinear,tile=10x10`, '-q:v', '6', path.join(dir, '%04d.jpg')], { low: true });
+    await fsp.writeFile(path.join(dir, 'pronto'), '');
+    return result();
+  });
+}
+
+// Timbre fingerprint: 12 MFCCs from 24 mel bands of a 512-point FFT.
+const TIMBRE = (() => {
+  const N = 512;
+  const SR = 16000;
+  const BANDS = 24;
+  const rev = new Uint16Array(N);
+  for (let i = 0, j = 0; i < N; i++) {
+    rev[i] = j;
+    let bit = N >> 1;
+    while (j & bit) { j ^= bit; bit >>= 1; }
+    j |= bit;
+  }
+  const cos = new Float64Array(N / 2);
+  const sin = new Float64Array(N / 2);
+  for (let i = 0; i < N / 2; i++) { cos[i] = Math.cos((2 * Math.PI * i) / N); sin[i] = -Math.sin((2 * Math.PI * i) / N); }
+  const hann = new Float64Array(320);
+  for (let i = 0; i < 320; i++) hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / 319);
+  const mel = (f) => 2595 * Math.log10(1 + f / 700);
+  const hz = (m) => 700 * (10 ** (m / 2595) - 1);
+  const edges = [];
+  for (let b = 0; b < BANDS + 2; b++) edges.push((hz(mel(100) + ((mel(7600) - mel(100)) * b) / (BANDS + 1)) * N) / SR);
+  const dct = [];
+  for (let k = 1; k <= 12; k++) dct.push(Float64Array.from({ length: BANDS }, (_, m) => Math.cos((Math.PI * k * (m + 0.5)) / BANDS)));
+  const re = new Float64Array(N);
+  const im = new Float64Array(N);
+  const energy = new Float64Array(BANDS);
+  return function frame(x, off, out, o) {
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < 320; i++) re[rev[i]] = x[off + i] * hann[i];
+    for (let size = 2; size <= N; size <<= 1) {
+      const half = size >> 1;
+      const step = N / size;
+      for (let i = 0; i < N; i += size) {
+        for (let j = 0; j < half; j++) {
+          const a = i + j;
+          const b = a + half;
+          const wr = cos[j * step];
+          const wi = sin[j * step];
+          const tr = re[b] * wr - im[b] * wi;
+          const ti = re[b] * wi + im[b] * wr;
+          re[b] = re[a] - tr; im[b] = im[a] - ti;
+          re[a] += tr; im[a] += ti;
+        }
+      }
+    }
+    for (let b = 0; b < BANDS; b++) {
+      let e = 1e-10;
+      const lo = edges[b];
+      const mid = edges[b + 1];
+      const hi = edges[b + 2];
+      for (let k = Math.ceil(lo); k < hi && k < N / 2; k++) {
+        const w = k < mid ? (k - lo) / (mid - lo) : (hi - k) / (hi - mid);
+        e += w * (re[k] * re[k] + im[k] * im[k]);
+      }
+      energy[b] = Math.log(e);
+    }
+    for (let k = 0; k < 12; k++) {
+      let c = 0;
+      for (let m = 0; m < BANDS; m++) c += energy[m] * dct[k][m];
+      out[o + k] = c;
+    }
+  };
+})();
+
+// One pass over the audio (mono, 16 kHz) in 20 ms steps: loudness (RMS) for
+// the waveform and pause detection, and the timbre fingerprint used to find
+// hesitations ("ééé", "ããã") that sound like an example.
 function waveform(file) {
   return new Promise((resolve, reject) => {
     const BIN = 320; // 20 ms at 16 kHz: high enough to "hear" sibilants like a final "s"
     const proc = spawn(ffmpegPath(), ['-v', 'error', '-i', file, '-vn', '-ac', '1', '-ar', '16000', '-f', 'f32le', 'pipe:1'], { windowsHide: true });
-    const out = [];
-    let acc = 0;
+    const rms = [];
+    const timbre = [];
+    const block = new Float32Array(BIN);
+    const fp = new Float32Array(12);
     let n = 0;
     let rest = Buffer.alloc(0);
+    const flush = (len) => {
+      let acc = 0;
+      for (let i = 0; i < len; i++) acc += block[i] * block[i];
+      rms.push(Math.sqrt(acc / len));
+      if (len < BIN) block.fill(0, len);
+      TIMBRE(block, 0, fp, 0);
+      timbre.push(...fp);
+    };
     proc.stdout.on('data', (chunk) => {
       const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk;
       const usable = buf.length - (buf.length % 4);
       for (let i = 0; i < usable; i += 4) {
-        const v = buf.readFloatLE(i);
-        acc += v * v;
-        n += 1;
-        if (n === BIN) {
-          out.push(Math.sqrt(acc / BIN));
-          acc = 0;
-          n = 0;
-        }
+        block[n++] = buf.readFloatLE(i);
+        if (n === BIN) { flush(BIN); n = 0; }
       }
       rest = buf.subarray(usable);
     });
     proc.on('error', reject);
     proc.on('close', () => {
-      if (n) out.push(Math.sqrt(acc / n));
-      resolve(new Float32Array(out).buffer);
+      if (n) flush(n);
+      resolve({ rms: new Float32Array(rms).buffer, timbre: new Float32Array(timbre).buffer });
     });
   });
-}
-
-// Lip-sync calibration. The person claps a few times in front of the camera:
-// each clap is a sharp click in the audio and, on video, the frame where the
-// hands meet (the motion stops at once). The median gap between the two is
-// the camera's delay exactly as it ends up in a recorded file.
-async function measureSync(file) {
-  const W = 64;
-  const H = 36;
-  const SR = 8000;
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'gravador-sync-'));
-  const aFile = path.join(dir, 'a.f32');
-  const vFile = path.join(dir, 'v.gray');
-  try {
-    // Both outputs share the file's timeline: the audio is padded to start at 0,
-    // and showinfo prints each frame's time on that same clock.
-    const log = await new Promise((resolve, reject) => {
-      const proc = spawn(ffmpegPath(), ['-hide_banner', '-y', '-i', file,
-        '-map', '0:a:0', '-af', `aresample=${SR}:async=1:first_pts=0`, '-ac', '1', '-f', 'f32le', aFile,
-        '-map', '0:v:0', '-vf', `scale=${W}:${H},format=gray,showinfo`, '-fps_mode', 'passthrough', '-f', 'rawvideo', vFile,
-      ], { windowsHide: true });
-      let err = '';
-      proc.stderr.on('data', (d) => { err += d.toString(); });
-      proc.on('error', reject);
-      proc.on('close', (code) => (code === 0 ? resolve(err) : reject(new Error(lastLines(err)))));
-    });
-    const pts = [...log.matchAll(/pts_time:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]));
-    const aBuf = await fsp.readFile(aFile);
-    const a = new Float32Array(aBuf.buffer.slice(aBuf.byteOffset, aBuf.byteOffset + aBuf.length - (aBuf.length % 4)));
-    const v = await fsp.readFile(vFile);
-    const px = W * H;
-    const n = Math.min(pts.length, Math.floor(v.length / px));
-    if (n < 30 || a.length < SR) throw new Error('A gravação de teste ficou curta demais.');
-
-    // Claps: 5 ms blocks far louder than the background and than what came just before.
-    const B = SR / 200;
-    const peaks = [];
-    for (let i = 0; i + B <= a.length; i += B) {
-      let m = 0;
-      for (let j = i; j < i + B; j++) m = Math.max(m, Math.abs(a[j]));
-      peaks.push(m);
-    }
-    const sorted = [...peaks].sort((x, y) => x - y);
-    const floor = sorted[Math.floor(sorted.length / 2)];
-    const top = sorted[sorted.length - 1];
-    if (top < 0.05 || top < floor * 8) throw new Error('Não ouvi as palmas. Bata palmas mais forte, perto do microfone.');
-    const claps = [];
-    const order = peaks.map((_, i) => i).filter((i) => peaks[i] >= Math.max(top * 0.3, floor * 8)).sort((x, y) => peaks[y] - peaks[x]);
-    for (const i of order) {
-      if (claps.some((c) => Math.abs(c - i * B) < SR * 0.3)) continue;
-      const p = peaks[i];
-      let on = Math.max(0, i * B - SR * 0.03);
-      while (on < i * B + B && Math.abs(a[on]) < p * 0.3) on++;
-      let pre = 0;
-      const p0 = Math.max(0, on - SR * 0.06);
-      const p1 = Math.max(p0 + 1, on - SR * 0.01);
-      for (let j = p0; j < p1; j++) pre += Math.abs(a[j]);
-      if (p > (pre / (p1 - p0)) * 8) claps.push(on); // a clap starts out of (near) silence; speech does not
-    }
-
-    // Motion: mean change from one frame to the next.
-    const E = new Float64Array(n);
-    for (let k = 1; k < n; k++) {
-      let s = 0;
-      for (let j = 0, o = k * px, q = o - px; j < px; j++) s += Math.abs(v[o + j] - v[q + j]);
-      E[k] = s / px;
-    }
-    // For each clap, the frame after which the motion stops most sharply is
-    // the first one showing the hands together; they met half a frame earlier.
-    const gaps = [];
-    for (const on of claps) {
-      const ta = on / SR;
-      let best = -1;
-      let drop = 0;
-      for (let k = 1; k < n - 1; k++) {
-        if (pts[k] < ta - 0.03 || pts[k] > ta + 0.45) continue;
-        const d = E[k] - E[k + 1];
-        if (d > drop) { drop = d; best = k; }
-      }
-      if (best > 0 && drop > 1.5) gaps.push(pts[best] - (pts[best] - pts[best - 1]) / 2 - ta);
-    }
-    gaps.sort((x, y) => x - y);
-    const med = gaps[Math.floor(gaps.length / 2)];
-    const agree = gaps.filter((g) => Math.abs(g - med) < 0.06);
-    if (agree.length < 2) throw new Error('Não consegui ver as palmas na câmera. Deixe as mãos bem visíveis e bata palmas devagar, com pausas.');
-    const ms = Math.round((agree.reduce((s, g) => s + g, 0) / agree.length) * 1000);
-    return { ms: Math.max(0, ms), claps: agree.length };
-  } finally {
-    fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
 }
 
 function lastLines(text, n = 6) {
@@ -725,6 +843,7 @@ async function runExport(job) {
         removed: job.removed || [],
         inserts: job.inserts || [],
         audioDelay: delayMs,
+        markers: job.markers || [],
         finalDuration: total,
         introApplied: !!intro || !!job.introApplied,
       };
@@ -799,6 +918,8 @@ async function galleryItemFromFolder(folder) {
       screenCrop: proj.screenCrop || null,
       inserts: fromOriginals ? (proj.inserts || []) : [],
       audioDelay: fromOriginals ? proj.audioDelay : 0,
+      preview: fromOriginals && exists(originalsAbs.preview) ? originalsAbs.preview : null,
+      markers: fromOriginals ? (proj.markers || []) : [],
       finalPath: fromOriginals ? path.join(folder, `${title}.mp4`) : main,
       tracks: fromOriginals
         ? ['camera', 'screen'].filter((k) => exists(originalsAbs[k])).map((k) => ({
@@ -1064,6 +1185,36 @@ function defaultsDir() {
   return app.isPackaged ? path.join(process.resourcesPath, 'defaults') : path.join(__dirname, 'build', 'defaults');
 }
 
+// The beta starts from the installed app's current settings (layouts, intro,
+// transition, logo). The installed app's folder is only read, never written.
+async function importStableSettings() {
+  if (CHANNEL !== 'beta' || fs.existsSync(SETTINGS_FILE())) return false;
+  const stableDir = path.join(app.getPath('appData'), STABLE_NAME);
+  const file = path.join(stableDir, 'settings.json');
+  if (!fs.existsSync(file)) return false;
+  try {
+    const s = JSON.parse(await fsp.readFile(file, 'utf8'));
+    delete s.mdeKeyEnc; // encrypted for the installed app only: the key is entered again
+    const mine = app.getPath('userData');
+    const introDir = path.join(stableDir, 'intro');
+    if (fs.existsSync(introDir)) await fsp.cp(introDir, path.join(mine, 'intro'), { recursive: true });
+    const prefs = { ...(s.prefs || {}) };
+    for (const key of ['intro', 'introV', 'transition', 'transitionV', 'logo']) {
+      const it = prefs[key];
+      if (!it || !it.path || !it.path.startsWith(stableDir)) continue;
+      const dest = path.join(mine, path.relative(stableDir, it.path));
+      const query = String(it.url || '').split('?')[1];
+      prefs[key] = { ...it, path: dest, url: pathToFileURL(dest).href + (query ? `?${query}` : '') };
+    }
+    settingsCache = { ...s, prefs };
+    await fsp.mkdir(mine, { recursive: true });
+    await fsp.writeFile(SETTINGS_FILE(), JSON.stringify(settingsCache, null, 2));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function applyBundledDefaults() {
   if (fs.existsSync(SETTINGS_FILE())) return;
   const dir = defaultsDir();
@@ -1163,6 +1314,8 @@ function registerIpc() {
   registerExtrasIpc();
   ipcMain.handle('app:info', () => ({
     version: app.getVersion(),
+    channel: CHANNEL,
+    test: CHANNEL === 'dev' && !!process.env.GRAVADOR_OFFSCREEN,
     defaultOutDir: defaultOutDir(),
   }));
 
@@ -1243,7 +1396,7 @@ function registerIpc() {
     await fsp.mkdir(originalsDir, { recursive: true });
     const streams = {};
     for (const key of ['main', ...tracks]) {
-      const name = key === 'main' ? 'final' : (key === 'camera' ? 'camera' : 'tela');
+      const name = { main: 'final', camera: 'camera', screen: 'tela', preview: 'previa' }[key];
       const tempPath = path.join(originalsDir, `${name} (gravando)${ext}`);
       const ws = fs.createWriteStream(tempPath);
       ws.on('error', (err) => sendMain('rec:error', err.message));
@@ -1297,6 +1450,7 @@ function registerIpc() {
         await fsp.rm(s.tempPath, { force: true });
         done[key] = s.path;
       } catch (err) {
+        if (key === 'preview') { await fsp.rm(s.tempPath, { force: true }); continue; } // only a convenience
         warnings.push(`Não foi possível preparar um dos arquivos; a gravação bruta foi mantida. (${String(err.message).slice(0, 200)})`);
         done[key] = s.tempPath;
       }
@@ -1319,9 +1473,10 @@ function registerIpc() {
       hasAudio: info.hasAudio,
       syncMs: meta.syncMs || 0, // camera delay already compensated while recording
       audioDelay: 0,
-      originals: { main: rel(done.main), camera: rel(done.camera), screen: rel(done.screen) },
+      originals: { main: rel(done.main), camera: rel(done.camera), screen: rel(done.screen), preview: rel(done.preview) },
       exports: null,
       removed: [],
+      markers: meta.markers || [],
     });
     const stat = await fsp.stat(done.main);
     return {
@@ -1336,6 +1491,7 @@ function registerIpc() {
       tracks: ['camera', 'screen'].filter((k) => done[k]).map((k) => ({
         key: k, source: done[k], output: path.join(folder, `${base} - ${TRACK_LABEL[k]}.mp4`),
       })),
+      preview: done.preview || null,
       warning: warnings[0] || null,
     };
   });
@@ -1357,7 +1513,9 @@ function registerIpc() {
 
   // --- media helpers for the editor
   ipcMain.handle('media:probe', (_e, file) => probe(file));
-  ipcMain.handle('media:waveform', (_e, file) => waveform(file));
+  ipcMain.handle('media:waveform', (_e, file) => cachedAudio(file, 'onda'));
+  ipcMain.handle('media:timbre', (_e, file) => cachedAudio(file, 'timbre'));
+  ipcMain.handle('media:thumbs', (_e, file, duration) => thumbsFor(file, duration));
   ipcMain.handle('sync:measure', async (_e, buf) => {
     const file = path.join(os.tmpdir(), `gravador-sync-${Date.now()}.mp4`);
     await fsp.writeFile(file, Buffer.from(buf));
@@ -1366,25 +1524,14 @@ function registerIpc() {
   ipcMain.handle('media:url', (_e, file) => pathToFileURL(file).href);
   // Video-only copy for the editor's players (no re-encode): a <video> with an
   // audio track opens a Windows audio stream on every play, which takes ~1 s.
-  ipcMain.handle('media:proxyVideo', async (_e, file) => {
-    const st = await fsp.stat(file);
-    const dir = path.join(os.tmpdir(), 'gravador-previas');
-    await fsp.mkdir(dir, { recursive: true });
-    const hash = require('crypto').createHash('sha1').update(`proxy|${file}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 16);
-    const out = path.join(dir, `${hash}-540p.mp4`);
-    if (!fs.existsSync(out)) {
-      const tmpOut = `${out}.part.mp4`;
-      await runFfmpeg(['-y', '-hide_banner', '-loglevel', 'error', '-i', file, '-map', '0:v:0', '-an',
-        '-vf', "scale='if(gt(iw,ih),-2,540)':'if(gt(iw,ih),540,-2)':flags=fast_bilinear",
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'fastdecode', '-g', '10', '-keyint_min', '10', '-sc_threshold', '0', '-bf', '0',
-        '-crf', '28', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tmpOut]);
-      await fsp.rename(tmpOut, out);
-    }
-    return pathToFileURL(out).href;
+  ipcMain.handle('media:proxyVideo', async (_e, file) => pathToFileURL(await proxyFor(file)).href);
+  ipcMain.handle('media:cachedProxy', async (_e, file) => {
+    const out = await cacheEntry('previa', file, '.mp4');
+    return fs.existsSync(out) ? pathToFileURL(out).href : null;
   });
   ipcMain.handle('media:previewVideo', async (_e, file) => {
     const st = await fsp.stat(file);
-    const dir = path.join(os.tmpdir(), 'gravador-previas');
+    const dir = tmpPath('gravador-previas');
     await fsp.mkdir(dir, { recursive: true });
     const hash = require('crypto').createHash('sha1').update(`${file}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 16);
     const out = path.join(dir, `${hash}.mp4`);
@@ -1471,8 +1618,9 @@ function registerIpc() {
   // --- recording UI orchestration (main window <-> floating bar)
   ipcMain.handle('ui:startCountdown', async (_e, { seconds, layouts, active, orientation }) => {
     recording = true;
+    syncShortcuts();
     if (keepAwakeId == null) keepAwakeId = powerSaveBlocker.start('prevent-display-sleep');
-    if (mainWin && !mainWin.isMinimized()) mainWin.minimize();
+    if ((readSettings().prefs || {}).minimizeOnRecord && mainWin && !mainWin.isMinimized()) mainWin.minimize();
     if (seconds > 0) {
       await showBar('countdown', { seconds, layouts, active, orientation });
     } else {
@@ -1498,6 +1646,7 @@ function registerIpc() {
 
   ipcMain.handle('ui:finalized', () => {
     recording = false;
+    syncShortcuts();
     if (keepAwakeId != null) { powerSaveBlocker.stop(keepAwakeId); keepAwakeId = null; }
     if (quitAfterFinish) app.quit();
     return true;
@@ -1536,7 +1685,8 @@ function registerIpc() {
 
 app.whenReady().then(async () => {
   // Old editor previews are only a cache.
-  fsp.rm(path.join(os.tmpdir(), 'gravador-previas'), { recursive: true, force: true }).catch(() => {});
+  fsp.rm(tmpPath('gravador-previas'), { recursive: true, force: true }).catch(() => {});
+  setTimeout(() => trimCache().catch(() => {}), 8000);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => {
     cb(['media', 'display-capture', 'clipboard-sanitized-write'].includes(permission));
   });
@@ -1544,10 +1694,10 @@ app.whenReady().then(async () => {
     ['media', 'display-capture'].includes(permission)
   ));
 
-  await applyBundledDefaults();
+  if (!(await importStableSettings())) await applyBundledDefaults();
   registerIpc();
   createMainWindow();
-  registerShortcuts();
+  if (CHANNEL === 'stable') registerShortcuts();
   setTimeout(resumeMdeUploads, 4000); // pick up uploads interrupted by a restart
 });
 

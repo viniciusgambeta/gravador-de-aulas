@@ -1,7 +1,7 @@
 {
   "name": "gravador-de-aulas",
   "productName": "Gravador de Aulas",
-  "version": "1.7.0",
+  "version": "2.0.0-beta.1",
   "description": "Grava tela + câmera + microfone, edita e exporta videoaulas leves em MP4 (Windows).",
   "main": "main.js",
   "author": "Vinicius Gambeta",
@@ -10,6 +10,7 @@
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win",
+    "dist:beta": "electron-builder --win --config build/beta.config.js",
     "pack": "electron-builder --win --dir"
   },
   "build": {
