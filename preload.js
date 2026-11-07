@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld('api', {
   chooseFolder: (current) => ipcRenderer.invoke('dialog:folder', current),
   showItem: (p) => ipcRenderer.invoke('shell:showItem', p),
   openPath: (p) => ipcRenderer.invoke('shell:openPath', p),
+  checkUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
+  openRelease: (url) => ipcRenderer.invoke('app:openRelease', url),
 
   media: {
     probe: (file) => ipcRenderer.invoke('media:probe', file),

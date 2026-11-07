@@ -10,6 +10,7 @@ import { analyzeTimbre, findHesitations } from './hesitations.js';
 const $ = (s, root = document) => root.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const RULER = 24;
+const STRIP = 30; // filmstrip under the ruler (once thumbnails exist)
 const MAX_PPS = 400;
 const BIN = 0.02; // waveform resolution (s)
 const SPEEDS = [1, 1.5, 2, 3, 4];
@@ -168,6 +169,7 @@ export class Cutter {
       if (this.p !== project) return;
       this.thumbs = t;
       this.sheetImgs = [];
+      this.requestDraw();
     }).catch(() => {});
   }
 
@@ -419,6 +421,7 @@ export class Cutter {
   }
 
   afterEdit(t) {
+    this.saveSoon();
     this.buildSeq();
     const keepFit = this.fitMode;
     if (keepFit) this.setPps(this.fitPps(), 0);
@@ -500,6 +503,19 @@ export class Cutter {
     }
     const src = this.srcOf(this.t);
     if (src != null) this.toggleTransition({ at: this.snap(src), o: this.t });
+  }
+
+  // Edits are kept as a draft as they happen: a crash or a power cut loses nothing.
+  saveSoon() {
+    const project = this.p;
+    if (!project || !project.folder) return;
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      if (this.p !== project) return;
+      this.api.saveProject(project.folder, {
+        removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, title: this.title(),
+      }).catch(() => {});
+    }, 1200);
   }
 
   undo() {
@@ -654,6 +670,7 @@ export class Cutter {
     if (src == null) return;
     this.markers = [...this.markers.filter((m) => Math.abs(m - src) > 0.3), src].sort((a, b) => a - b);
     this.toast('Marca adicionada. N vai para a próxima.', 'ok', 1800);
+    this.saveSoon();
     this.renderAll();
   }
 
@@ -1377,6 +1394,19 @@ export class Cutter {
     this.renderAll();
   }
 
+  sheetImg(i) {
+    if (!this.sheetImgs[i]) {
+      const img = new Image();
+      img.onload = () => {
+        this.requestDraw();
+        if (this.hover) this.showThumb(this.hover.x, this.hover.t);
+      };
+      img.src = this.thumbs.sheets[i];
+      this.sheetImgs[i] = img;
+    }
+    return this.sheetImgs[i];
+  }
+
   showThumb(x, t) {
     if (!this.outDur) return;
     const box = this.hoverBox;
@@ -1394,11 +1424,8 @@ export class Cutter {
     const idx = Math.min(Math.floor(this.vt(src) / th.interval), th.sheets.length * 100 - 1);
     const sheet = Math.floor(idx / 100);
     const cell = idx % 100;
-    const img = this.sheetImgs[sheet] || (this.sheetImgs[sheet] = Object.assign(new Image(), { src: th.sheets[sheet] }));
-    if (!img.complete) {
-      img.onload = () => { if (this.hover) this.showThumb(this.hover.x, this.hover.t); };
-      return;
-    }
+    const img = this.sheetImg(sheet);
+    if (!img.complete) return; // drawn again when it loads
     const k = Math.min(cv.width / th.w, cv.height / th.h);
     const dw = th.w * k;
     const dh = th.h * k;
@@ -1630,11 +1657,42 @@ export class Cutter {
     const H = this.viewH;
     const pps = this.pps;
     const v0 = this.viewStart;
-    const top = RULER + 4;
+    const strip = this.thumbs && this.thumbs.sheets.length ? STRIP : 0;
+    const top = RULER + 4 + strip;
     const th = H - top - 6;
     const mid = top + th / 2;
     const font = '"Segoe UI Variable Text", "Segoe UI", sans-serif';
     ctx.clearRect(0, 0, W, H);
+
+    // filmstrip: a frame every few pixels, to find a moment by eye. Tiles are
+    // anchored to the timeline, so they don't swim while scrolling.
+    if (strip) {
+      const tb = this.thumbs;
+      const fh = strip - 2;
+      const fw = Math.max(16, Math.round((fh * tb.w) / tb.h));
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, RULER + 2, W, fh);
+      ctx.clip();
+      ctx.fillStyle = '#16191f';
+      ctx.fillRect(0, RULER + 2, W, fh);
+      for (let x = -((v0 * pps) % fw); x < W; x += fw) {
+        const t = v0 + (x + fw / 2) / pps;
+        if (t < 0 || t > this.outDur) continue;
+        const src = this.srcOf(t);
+        if (src == null) {
+          ctx.fillStyle = 'rgba(123,128,255,0.35)';
+          ctx.fillRect(x, RULER + 2, fw - 1, fh);
+          continue;
+        }
+        const idx = Math.min(Math.floor(this.vt(src) / tb.interval), tb.sheets.length * 100 - 1);
+        const img = this.sheetImg(Math.floor(idx / 100));
+        if (!img.complete || !img.naturalWidth) continue;
+        const cell = idx % 100;
+        ctx.drawImage(img, (cell % 10) * tb.w, Math.floor(cell / 10) * tb.h, tb.w, tb.h, x, RULER + 2, fw - 1, fh);
+      }
+      ctx.restore();
+    }
 
     // ruler (final-video time)
     const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800];

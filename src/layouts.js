@@ -15,6 +15,12 @@ export const PRESETS = {
     { key: 'lado', name: 'Lado a lado' },
     { key: 'tela', name: 'Só a tela' },
     { key: 'camera', name: 'Só a câmera' },
+    // extra: offered under "Novo", not created for everyone by default
+    { key: 'aula-esq', name: 'Aula (câmera à esquerda)', extra: true },
+    { key: 'canto-esq', name: 'Câmera no canto esquerdo', extra: true },
+    { key: 'pip', name: 'Câmera retangular', extra: true },
+    { key: 'destaque', name: 'Câmera em destaque', extra: true },
+    { key: 'meio', name: 'Meio a meio', extra: true },
   ],
   v: [
     { key: 'v-split', name: 'Tela + câmera' },
@@ -22,6 +28,9 @@ export const PRESETS = {
     { key: 'v-zoom', name: 'Tela com zoom' },
     { key: 'v-camera', name: 'Só a câmera' },
     { key: 'v-tela', name: 'Só a tela' },
+    { key: 'v-meio', name: 'Meio a meio', extra: true },
+    { key: 'v-bolha-topo', name: 'Tela + bolha no topo', extra: true },
+    { key: 'v-destaque', name: 'Câmera + tela no topo', extra: true },
   ],
 };
 
@@ -73,6 +82,49 @@ function horizontalScene(key, sa) {
   switch (key) {
     case 'canto':
       return { order: ['screen', 'camera'], screen: fullScreen, camera: cornerCam };
+
+    case 'canto-esq':
+      return { order: ['screen', 'camera'], screen: fullScreen, camera: { ...cornerCam, x: 48 } };
+
+    case 'pip':
+      // A small 16:9 camera window in the corner, like a video call.
+      return {
+        order: ['screen', 'camera'],
+        screen: fullScreen,
+        camera: baseLayer({ x: W - 480 - 48, y: H - 270 - 48, w: 480, h: 270, radius: 18, shadow: true, borderWidth: 4, borderColor: '#ffffff' }),
+      };
+
+    case 'destaque':
+      // The camera fills the frame; the screen is a card in the corner.
+      return {
+        order: ['camera', 'screen'],
+        screen: baseLayer({ ...fit(sa, { x: W - 40 - 720, y: 40, w: 720, h: 405 }), radius: 14, shadow: true }),
+        camera: baseLayer({ x: 0, y: 0, w: W, h: H }),
+      };
+
+    case 'meio': {
+      const s = fit(sa, { x: 40, y: 40, w: 920, h: H - 80 });
+      return {
+        order: ['screen', 'camera'],
+        screen: baseLayer({ ...s, radius: 16, shadow: true }),
+        camera: baseLayer({ x: 1000, y: 40, w: W - 1000 - 40, h: H - 80, radius: 16, shadow: true }),
+      };
+    }
+
+    case 'aula-esq': {
+      // "Aula" mirrored: the vertical camera on the left.
+      const camW = 380;
+      const camH = 640;
+      const camX = 40;
+      const left = camX + camW - 108;
+      const s = fit(sa, { x: left, y: 56, w: W - 48 - left, h: H - 112 });
+      const camY = Math.round(Math.min(Math.max(s.y + s.h / 2 - camH / 2, 40), H - camH - 40));
+      return {
+        order: ['screen', 'camera'],
+        screen: baseLayer({ ...s, radius: 14, shadow: true }),
+        camera: baseLayer({ x: camX, y: camY, w: camW, h: camH, radius: 28, shadow: true }),
+      };
+    }
 
     case 'lado': {
       const s = fit(sa, { x: 40, y: 40, w: 1260, h: H - 80 });
@@ -137,6 +189,29 @@ function verticalScene(key, sa) {
       };
     }
 
+    case 'v-meio':
+      // Screen in the top half, camera filling the bottom half.
+      return {
+        order: ['screen', 'camera'],
+        screen: baseLayer({ ...fit(sa, { x: 0, y: 0, w: W, h: H / 2 }) }),
+        camera: baseLayer({ x: 0, y: H / 2, w: W, h: H / 2 }),
+      };
+
+    case 'v-bolha-topo':
+      return {
+        order: ['screen', 'camera'],
+        screen: baseLayer({ x: 0, y: 0, w: W, h: H }),
+        camera: { ...bubble, y: 140, w: 380, h: 380, x: Math.round((W - 380) / 2) },
+      };
+
+    case 'v-destaque':
+      // The camera fills the frame; the screen is a card at the top.
+      return {
+        order: ['camera', 'screen'],
+        screen: baseLayer({ ...fit(sa, { x: 60, y: 160, w: W - 120, h: 600 }), radius: 24, shadow: true, borderWidth: 4, borderColor: '#ffffff' }),
+        camera: baseLayer({ x: 0, y: 0, w: W, h: H }),
+      };
+
     case 'v-zoom':
       // The screen fills the frame (zoom/pan to pick the area) with a camera bubble.
       return {
@@ -194,7 +269,7 @@ export function makeLayout(base, name, screenAspect, id = newId()) {
 }
 
 export function defaultLayouts(screenAspect, orientation = 'h') {
-  return PRESETS[orientation].map((p) => makeLayout(p.key, p.name, screenAspect, p.key));
+  return PRESETS[orientation].filter((p) => !p.extra).map((p) => makeLayout(p.key, p.name, screenAspect, p.key));
 }
 
 export const BACKGROUNDS = [

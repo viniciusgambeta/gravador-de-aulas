@@ -288,7 +288,7 @@ function closeStream(stream) {
 // ---------------------------------------------------------------- media + export
 
 const createdFiles = new Set();
-let exportProc = null;
+const exportProcs = new Set();
 let exportCancelled = false;
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|bmp)$/i;
@@ -530,7 +530,10 @@ function lastLines(text, n = 6) {
 function ffmpegRun(args, { total, onProgress } = {}) {
   return new Promise((resolve, reject) => {
     const proc = spawn(ffmpegPath(), args, { windowsHide: true });
-    exportProc = proc;
+    exportProcs.add(proc);
+    // Below normal: a recording (or anything else) always comes first; with
+    // nothing else running it gets the whole CPU anyway.
+    try { os.setPriority(proc.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* exited */ }
     let err = '';
     let buf = '';
     proc.stdout.on('data', (d) => {
@@ -544,9 +547,9 @@ function ffmpegRun(args, { total, onProgress } = {}) {
       }
     });
     proc.stderr.on('data', (d) => { err = (err + d.toString()).slice(-30000); });
-    proc.on('error', (e) => { exportProc = null; reject(e); });
+    proc.on('error', (e) => { exportProcs.delete(proc); reject(e); });
     proc.on('close', (code) => {
-      exportProc = null;
+      exportProcs.delete(proc);
       if (exportCancelled) reject(new Error('cancelled'));
       else if (code === 0) resolve(err);
       else reject(new Error(lastLines(err) || `ffmpeg saiu com código ${code}`));
@@ -661,9 +664,7 @@ async function runExport(job) {
   const vOff = delayMs / 1000;
 
   // Progress is reported per phase and as one overall number.
-  const weights = [];
-  if (level && job.hasAudio !== false) weights.push(['audio', 0.08 * keptDur]);
-  weights.push(['video', total]);
+  const weights = [['video', total], ['mux', 0.02 * total]];
   for (const t of tracks) weights.push([t.key, (t.key === 'screen' ? 0.8 : 0.5) * keptDur]);
   const sum = weights.reduce((acc, [, w]) => acc + w, 0) || 1;
   const send = (phase, pct) => {
@@ -672,7 +673,9 @@ async function runExport(job) {
       if (name === phase) { done += w * pct; break; }
       done += w;
     }
-    sendMain('export:progress', { phase, pct, overall: Math.min(1, done / sum) });
+    const overall = Math.min(1, done / sum);
+    sendMain('export:progress', { phase, pct, overall });
+    if (mainWin && !mainWin.isDestroyed()) mainWin.setProgressBar(Math.max(0.01, overall));
   };
 
   exportCancelled = false;
@@ -685,50 +688,13 @@ async function runExport(job) {
     const hasAudio = job.hasAudio !== false;
     const sel = selectExpr(segs.map((it) => [it.a, it.b]), fps);
     const aSel = `asetnsamples=n=${ns}:p=0,aselect='${sel}',asetpts=N/SR/TB`;
-
-    // ---- pass 1: loudness of the lesson audio (as recorded, then after the compressor)
-    let levelOn = false;
-    let preGain = 0;
-    let gain = 0;
-    let introGain = 0;
-    let transGain = 0;
-    if (level && hasAudio) {
-      const measure = async (chain, from, to) => {
-        const f = path.join(tmp, 'measure.txt');
-        await fsp.writeFile(f, `[0:a]${AUDIO_IN},${aSel},${chain},ebur128=framelog=quiet[a]`);
-        const out = await ffmpegRun(
-          ['-hide_banner', '-nostats', '-progress', 'pipe:1', '-i', job.source, '-filter_complex_script', f, '-map', '[a]', '-f', 'null', '-'],
-          { total: keptDur, onProgress: (pct) => send('audio', from + pct * (to - from)) },
-        );
-        const m = [...out.matchAll(/I:\s+(-?[\d.]+) LUFS/g)].pop();
-        return m ? Number(m[1]) : NaN;
-      };
-      send('audio', 0);
-      const raw = await measure(HIGHPASS, 0, 0.5);
-      levelOn = Number.isFinite(raw) && raw > -60; // a silent take is left alone
-      if (levelOn) {
-        preGain = gainFor(raw);
-        gain = gainFor(await measure(`${HIGHPASS},volume=${preGain.toFixed(2)}dB,${COMPRESSOR}`, 0.5, 1));
-      }
-      const clipGain = async (clip) => (clip && clip.hasAudio && !clip.isImage
-        ? gainFor(await measureLoudness(['-i', clip.path], `[0:a]${AUDIO_IN},ebur128=framelog=quiet[a]`, clip.duration, null))
-        : 0);
-      introGain = await clipGain(intro);
-      if (nTrans) transGain = await clipGain(trans);
-    }
-    const lev = levelOn
-      ? `,${HIGHPASS},volume=${preGain.toFixed(2)}dB,${COMPRESSOR},volume=${gain.toFixed(2)}dB,${LIMITER}`
-      : '';
-    const clipLevel = (g) => (level ? `,volume=${g.toFixed(2)}dB,${LIMITER}` : '');
     const audioArgs = ['-c:a', 'aac', '-b:a', job.stereo ? '128k' : '96k', '-ac', job.stereo ? '2' : '1', '-ar', '48000'];
     const videoArgs = (preset, q) => [
       '-c:v', 'libx264', '-preset', preset, '-crf', String(q), '-profile:v', 'high', '-pix_fmt', 'yuv420p',
       '-x264-params', `keyint=${fps * 10}:min-keyint=${fps}`, '-r', String(fps),
     ];
-
-    // Lesson pieces of one input: every kept span is trimmed on the frame grid
-    // (video) and to the sample (audio), so cuts are exact and never drift.
-    const pieces = (vIn, aIn, p, vFilter) => {
+    // Separate camera/screen files: one pass each, same cuts and leveling.
+    const pieces = (vIn, aIn, p, vFilter, lev = '') => {
       const n = segs.length;
       const vl = segs.map((_, i) => `[${p}v${i}]`).join('');
       const al = segs.map((_, i) => `[${p}a${i}]`).join('');
@@ -737,65 +703,148 @@ async function runExport(job) {
         `[${aIn}]${AUDIO_IN}${n > 1 ? `,asplit=${n}` : ''}${al}`,
       ];
       segs.forEach((it, i) => {
-        const len = it.b - it.a;
-        const va = Math.max(0, it.a + vOff - half);
-        lines.push(`[${p}v${i}]trim=start=${va.toFixed(4)}:end=${(va + len).toFixed(4)},setpts=PTS-STARTPTS,${vFilter}[${p}sv${i}]`);
-        // 6 ms micro-fades at each seam: no clicks, inaudible otherwise.
+        const nf = Math.max(1, Math.round((it.b - it.a) * fps));
+        const len = nf / fps;
+        const f0 = Math.max(0, Math.round((it.a + vOff) * fps));
+        lines.push(`[${p}v${i}]trim=start_frame=${f0}:end_frame=${f0 + nf},setpts=PTS-STARTPTS,${vFilter}[${p}sv${i}]`);
         const fades = n > 1 && len > 0.05 ? `,afade=t=in:d=0.006,afade=t=out:st=${(len - 0.006).toFixed(4)}:d=0.006` : '';
-        lines.push(`[${p}a${i}]atrim=start=${it.a.toFixed(4)}:end=${it.b.toFixed(4)},asetpts=PTS-STARTPTS${fades}${lev}[${p}sa${i}]`);
+        lines.push(`[${p}a${i}]atrim=start=${it.a.toFixed(4)}:end=${(it.a + len).toFixed(4)},asetpts=PTS-STARTPTS${fades}${lev}[${p}sa${i}]`);
       });
       return lines;
     };
 
-    // ---- pass 2: final video = intro + pieces + transitions, leveled and compressed
+    // The video is encoded while the audio is measured and encoded alongside
+    // (the measurements used to hold everything up); then both are joined
+    // without re-encoding. Every piece lasts a whole number of frames in both,
+    // so sound and picture stay in step to the frame.
+    const frames = (len) => Math.max(1, Math.round(len * fps));
+    const introD = intro ? frames(intro.duration) / fps : 0;
+    const transD = nTrans ? frames(transDur) / fps : 0;
     const FIT = `scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1`;
-    const inputs = ['-i', job.source];
-    let next = 1;
-    let mainA = '0:a';
-    if (!hasAudio) {
-      inputs.push('-f', 'lavfi', '-t', String(job.duration), '-i', 'anullsrc=r=48000:cl=stereo');
-      mainA = `${next}:a`;
-      next += 1;
-    }
-    const graph = pieces('0:v', mainA, 'm', `${FIT},format=yuv420p`);
-    const order = [];
+    const clipV = (label, D, out) => `[${label}]${FIT},fps=${fps},format=yuv420p,tpad=stop_mode=clone:stop_duration=1,trim=end_frame=${frames(D)},setpts=PTS-STARTPTS${out}`;
+    const clipA = (label, D, gainChain, out) => `[${label}]${AUDIO_IN},apad,atrim=duration=${D.toFixed(4)},asetpts=PTS-STARTPTS${gainChain}${out}`;
+    const n = segs.length;
+
+    // ---- video
+    const vInputs = ['-i', job.source];
+    const vGraph = [`[0:v]fps=${fps}${n > 1 ? `,split=${n}` : ''}${segs.map((_, i) => `[v${i}]`).join('')}`];
+    // Cut by frame number: after fps=, frame k is the picture at k/fps. (Times
+    // with a half-frame margin were rounded either way and could shift a piece
+    // by one frame.)
+    const firstFrame = (it) => Math.max(0, Math.round((it.a + vOff) * fps));
+    segs.forEach((it, i) => {
+      const f0 = firstFrame(it);
+      vGraph.push(`[v${i}]trim=start_frame=${f0}:end_frame=${f0 + frames(it.b - it.a)},setpts=PTS-STARTPTS,${FIT},format=yuv420p[sv${i}]`);
+    });
+    const vOrder = [];
+    let vNext = 1;
     if (intro) {
-      const c = clipInputs(inputs, intro, fps, intro.duration, next);
-      next = c.next;
-      const D = intro.duration.toFixed(3);
-      graph.push(`[${c.v}]${FIT},fps=${fps},format=yuv420p,trim=duration=${D},setpts=PTS-STARTPTS[iv]`);
-      graph.push(`[${c.a}]${AUDIO_IN},apad,atrim=duration=${D},asetpts=PTS-STARTPTS${intro.hasAudio ? clipLevel(introGain) : ''}[ia]`);
-      order.push('[iv][ia]');
+      const c = clipInputs(vInputs, intro, fps, intro.duration, vNext);
+      vNext = c.next;
+      vGraph.push(clipV(c.v, introD, '[iv]'));
+      vOrder.push('[iv]');
     }
     if (nTrans) {
-      const c = clipInputs(inputs, trans, fps, transDur, next);
-      next = c.next;
-      const D = transDur.toFixed(3);
-      const tv = Array.from({ length: nTrans }, (_, j) => `[tv${j}]`).join('');
-      const ta = Array.from({ length: nTrans }, (_, j) => `[ta${j}]`).join('');
-      graph.push(`[${c.v}]${FIT},fps=${fps},format=yuv420p,trim=duration=${D},setpts=PTS-STARTPTS${nTrans > 1 ? `,split=${nTrans}` : ''}${tv}`);
-      graph.push(`[${c.a}]${AUDIO_IN},apad,atrim=duration=${D},asetpts=PTS-STARTPTS${trans.hasAudio ? clipLevel(transGain) : ''}${nTrans > 1 ? `,asplit=${nTrans}` : ''}${ta}`);
+      const c = clipInputs(vInputs, trans, fps, transDur, vNext);
+      vNext = c.next;
+      vGraph.push(clipV(c.v, transD, nTrans > 1 ? `,split=${nTrans}${Array.from({ length: nTrans }, (_, j) => `[tv${j}]`).join('')}` : '[tv0]'));
     }
-    let si = 0;
-    let ti = 0;
-    for (const it of seq) {
-      if (it.t === 's') { order.push(`[msv${si}][msa${si}]`); si += 1; } else { order.push(`[tv${ti}][ta${ti}]`); ti += 1; }
+    {
+      let si = 0;
+      let ti = 0;
+      for (const it of seq) vOrder.push(it.t === 's' ? `[sv${si++}]` : `[tv${ti++}]`);
     }
-    graph.push(`${order.join('')}concat=n=${order.length}:v=1:a=1[v][a]`);
-    const f2 = path.join(tmp, 'export.txt');
-    await fsp.writeFile(f2, graph.join(';\n'));
-
+    vGraph.push(`${vOrder.join('')}concat=n=${vOrder.length}:v=1:a=0[v]`);
+    const fv = path.join(tmp, 'video.txt');
+    await fsp.writeFile(fv, vGraph.join(';\n'));
+    const vFile = path.join(tmp, 'video.mp4');
     send('video', 0);
-    await ffmpegRun([
+    const videoJob = ffmpegRun([
       '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
-      ...inputs,
-      '-filter_complex_script', f2,
-      '-map', '[v]', '-map', '[a]',
+      ...vInputs,
+      '-filter_complex_script', fv,
+      '-map', '[v]', '-an',
       ...videoArgs('slow', crf),
-      ...audioArgs,
-      '-movflags', '+faststart',
-      partial,
+      vFile,
     ], { total, onProgress: (pct) => send('video', pct) });
+
+    // ---- audio: loudness of the lesson (as recorded, then after the compressor), then the encode
+    const aFile = path.join(tmp, 'audio.m4a');
+    const audioJob = (async () => {
+      let levelOn = false;
+      let preGain = 0;
+      let gain = 0;
+      let introGain = 0;
+      let transGain = 0;
+      if (level && hasAudio) {
+        const measure = async (chain) => {
+          const f = path.join(tmp, 'measure.txt');
+          await fsp.writeFile(f, `[0:a]${AUDIO_IN},${aSel},${chain},ebur128=framelog=quiet[a]`);
+          const out = await ffmpegRun(['-hide_banner', '-nostats', '-vn', '-i', job.source, '-filter_complex_script', f, '-map', '[a]', '-f', 'null', '-']);
+          const m = [...out.matchAll(/I:\s+(-?[\d.]+) LUFS/g)].pop();
+          return m ? Number(m[1]) : NaN;
+        };
+        const raw = await measure(HIGHPASS);
+        levelOn = Number.isFinite(raw) && raw > -60; // a silent take is left alone
+        if (levelOn) {
+          preGain = gainFor(raw);
+          gain = gainFor(await measure(`${HIGHPASS},volume=${preGain.toFixed(2)}dB,${COMPRESSOR}`));
+        }
+        const clipGain = async (clip) => (clip && clip.hasAudio && !clip.isImage
+          ? gainFor(await measureLoudness(['-i', clip.path], `[0:a]${AUDIO_IN},ebur128=framelog=quiet[a]`, clip.duration, null))
+          : 0);
+        introGain = await clipGain(intro);
+        if (nTrans) transGain = await clipGain(trans);
+      }
+      const lev = levelOn ? `,${HIGHPASS},volume=${preGain.toFixed(2)}dB,${COMPRESSOR},volume=${gain.toFixed(2)}dB,${LIMITER}` : '';
+      const clipLevel = (g) => (level ? `,volume=${g.toFixed(2)}dB,${LIMITER}` : '');
+      const aInputs = ['-i', job.source];
+      let aNext = 1;
+      let mainA = '0:a';
+      if (!hasAudio) {
+        aInputs.push('-f', 'lavfi', '-t', String(job.duration), '-i', 'anullsrc=r=48000:cl=stereo');
+        mainA = `${aNext}:a`;
+        aNext += 1;
+      }
+      const aGraph = [`[${mainA}]${AUDIO_IN}${n > 1 ? `,asplit=${n}` : ''}${segs.map((_, i) => `[a${i}]`).join('')}`];
+      segs.forEach((it, i) => {
+        const len = frames(it.b - it.a) / fps;
+        // 6 ms micro-fades at each seam: no clicks, inaudible otherwise.
+        const fades = n > 1 && len > 0.05 ? `,afade=t=in:d=0.006,afade=t=out:st=${(len - 0.006).toFixed(4)}:d=0.006` : '';
+        aGraph.push(`[a${i}]atrim=start=${it.a.toFixed(4)}:end=${(it.a + len).toFixed(4)},asetpts=PTS-STARTPTS,apad,atrim=duration=${len.toFixed(4)}${fades}${lev}[sa${i}]`);
+      });
+      const aOrder = [];
+      if (intro) {
+        const c = clipInputs(aInputs, intro, fps, intro.duration, aNext);
+        aNext = c.next;
+        aGraph.push(clipA(c.a, introD, intro.hasAudio ? clipLevel(introGain) : '', '[ia]'));
+        aOrder.push('[ia]');
+      }
+      if (nTrans) {
+        const c = clipInputs(aInputs, trans, fps, transDur, aNext);
+        aNext = c.next;
+        aGraph.push(clipA(c.a, transD, trans.hasAudio ? clipLevel(transGain) : '', nTrans > 1 ? `,asplit=${nTrans}${Array.from({ length: nTrans }, (_, j) => `[ta${j}]`).join('')}` : '[ta0]'));
+      }
+      let si = 0;
+      let ti = 0;
+      for (const it of seq) aOrder.push(it.t === 's' ? `[sa${si++}]` : `[ta${ti++}]`);
+      aGraph.push(`${aOrder.join('')}concat=n=${aOrder.length}:v=0:a=1[a]`);
+      const fa = path.join(tmp, 'audio.txt');
+      await fsp.writeFile(fa, aGraph.join(';\n'));
+      await ffmpegRun(['-hide_banner', '-nostats', '-y', ...aInputs, '-filter_complex_script', fa, '-map', '[a]', '-vn', ...audioArgs, aFile]);
+      return lev;
+    })();
+    let lev = '';
+    try {
+      [, lev] = await Promise.all([videoJob, audioJob]);
+    } catch (err) {
+      for (const proc of exportProcs) proc.kill(); // the other half stops too
+      await Promise.allSettled([videoJob, audioJob]);
+      throw err;
+    }
+    send('mux', 0);
+    await ffmpegRun(['-hide_banner', '-nostats', '-y', '-i', vFile, '-i', aFile, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', partial]);
+    send('mux', 1);
 
     // ---- separate camera / screen files: same cuts and audio, no intro or transitions
     const trackOut = [];
@@ -805,7 +854,7 @@ async function runExport(job) {
       const ft = path.join(tmp, `${t.key}.txt`);
       const c = t.key === 'screen' && job.screenCrop;
       const cropF = c ? `crop=trunc(iw*${c.w.toFixed(4)}/2)*2:trunc(ih*${c.h.toFixed(4)}/2)*2:iw*${c.x.toFixed(4)}:ih*${c.y.toFixed(4)},` : '';
-      const tg = pieces('0:v', '0:a', 't', `${cropF}scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p`);
+      const tg = pieces('0:v', '0:a', 't', `${cropF}scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p`, lev);
       tg.push(`${segs.map((_, i) => `[tsv${i}][tsa${i}]`).join('')}concat=n=${segs.length}:v=1:a=1[v][a]`);
       await fsp.writeFile(ft, tg.join(';\n'));
       send(t.key, 0);
@@ -862,7 +911,12 @@ async function runExport(job) {
     for (const f of partials) await fsp.rm(f, { force: true }).catch(() => {});
     throw err;
   } finally {
-    await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    if (!(CHANNEL === 'dev' && process.env.GRAVADOR_KEEP_TMP)) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    else console.log('export tmp kept:', tmp);
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.setProgressBar(-1);
+      if (!mainWin.isFocused() && !exportCancelled) mainWin.flashFrame(true);
+    }
   }
 }
 
@@ -1307,6 +1361,25 @@ function registerMdeIpc() {
   ipcMain.handle('mde:open', (_e, url) => {
     if (/^https:\/\//.test(url || '')) shell.openExternal(url);
   });
+
+  // The team learns about a new version from the GitHub releases.
+  ipcMain.handle('app:checkUpdate', async () => {
+    if (CHANNEL !== 'stable') return null;
+    const res = await fetch('https://api.github.com/repos/viniciusgambeta/gravador-de-aulas/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'gravador-de-aulas' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const rel = await res.json();
+    const latest = String(rel.tag_name || '').replace(/^v/, '');
+    const num = (v) => v.split(/[.-]/).slice(0, 3).map((x) => Number(x) || 0);
+    const [a, b] = [num(latest), num(app.getVersion())];
+    const newer = a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+    return { version: latest, url: rel.html_url, newer: newer > 0 };
+  });
+  ipcMain.handle('app:openRelease', (_e, url) => {
+    if (/^https:\/\/github\.com\/viniciusgambeta\/gravador-de-aulas\//.test(url || '')) shell.openExternal(url);
+  });
 }
 
 function registerIpc() {
@@ -1611,7 +1684,7 @@ function registerIpc() {
   ipcMain.handle('export:run', (_e, job) => runExport(job));
   ipcMain.handle('export:cancel', () => {
     exportCancelled = true;
-    if (exportProc) exportProc.kill();
+    for (const proc of exportProcs) proc.kill();
     return true;
   });
 
@@ -1688,7 +1761,7 @@ app.whenReady().then(async () => {
   fsp.rm(tmpPath('gravador-previas'), { recursive: true, force: true }).catch(() => {});
   setTimeout(() => trimCache().catch(() => {}), 8000);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => {
-    cb(['media', 'display-capture', 'clipboard-sanitized-write'].includes(permission));
+    cb(['media', 'display-capture', 'clipboard-sanitized-write', 'notifications'].includes(permission));
   });
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => (
     ['media', 'display-capture'].includes(permission)

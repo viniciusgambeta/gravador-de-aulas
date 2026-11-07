@@ -19,6 +19,12 @@ hydrateIcons();
 
 const info = await api.info();
 if (info.channel === 'beta') $('.brand-name').insertAdjacentHTML('beforeend', ' <span class="beta-pill">Beta</span>');
+if (info.channel === 'stable') {
+  setTimeout(async () => {
+    const u = await api.checkUpdate().catch(() => null);
+    if (u && u.newer) toast(`Saiu a versão ${u.version} do Gravador de Aulas.`, 'info', 20000, { label: 'Baixar', onClick: () => api.openRelease(u.url) });
+  }, 10000);
+}
 const saved = await api.getSettings();
 
 // The recording itself is a high-bitrate master (temporary); the size of the
@@ -656,7 +662,7 @@ function uniqueName(base) {
   return `${base} ${i}`;
 }
 
-function insertLayout(copyOf, name) {
+function insertLayout(copyOf, name, afterId = copyOf.id) {
   const list = layouts();
   if (list.length >= MAX_LAYOUTS) {
     toast(`Você pode ter até ${MAX_LAYOUTS} layouts em cada formato (um por atalho Alt+Shift+1…9).`);
@@ -667,7 +673,7 @@ function insertLayout(copyOf, name) {
   copy.id = newId();
   copy.name = uniqueName(name);
   copy.custom = true;
-  const at = list.findIndex((l) => l.id === copyOf.id) + 1;
+  const at = list.findIndex((l) => l.id === afterId) + 1 || list.length;
   list.splice(at, 0, copy);
   S.active[S.orientation] = copy.id;
   commitChange(true);
@@ -680,6 +686,27 @@ function insertLayout(copyOf, name) {
 function addLayout() {
   const l = insertLayout(scene(), 'Novo layout');
   if (l) startRename(l.id);
+}
+
+function addFromPreset(key) {
+  const p = PRESETS[S.orientation].find((x) => x.key === key);
+  if (!p) return;
+  insertLayout({ ...defaultScene(key, screenAspect), base: key }, p.name, S.active[S.orientation]);
+}
+
+function openPresetMenu(anchor) {
+  const menu = $('#preset-menu');
+  if (!menu.hidden) { closeLayoutMenu(); return; }
+  closeLayoutMenu();
+  const o = S.orientation;
+  menu.innerHTML = `<button data-preset="">${icon('copy', 15)} Copiar o layout atual</button><span class="menu-sep"></span><span class="menu-label">Modelos</span>`
+    + PRESETS[o].map((p) => `<button data-preset="${p.key}"><span class="mini preset-mini ${o}">${miniHTML(defaultScene(p.key, screenAspect), o)}</span>${esc(p.name)}</button>`).join('');
+  const panel = menu.offsetParent || menu.parentElement;
+  const a = anchor.getBoundingClientRect();
+  const p = panel.getBoundingClientRect();
+  menu.hidden = false;
+  menu.style.left = `${Math.max(8, Math.min(a.left - p.left, p.width - menu.offsetWidth - 8))}px`;
+  menu.style.top = `${a.bottom - p.top + 4}px`;
 }
 
 function duplicateLayout(id) {
@@ -783,6 +810,7 @@ function openLayoutMenu(id, anchor) {
 
 function closeLayoutMenu() {
   $('#layout-menu').hidden = true;
+  $('#preset-menu').hidden = true;
   menuFor = null;
 }
 
@@ -1176,7 +1204,7 @@ function renderLayoutGrid() {
       <button class="lc-more" data-menu="${esc(l.id)}" title="Opções do layout">${icon('more', 14)}</button>
     </div>`).join('')
     + (list.length < MAX_LAYOUTS ? `
-    <button class="layout-card add" data-add title="Criar um novo layout a partir do atual">
+    <button class="layout-card add" data-add title="Criar um layout: a partir do atual ou de um modelo">
       <span class="mini add-mini">${icon('plus', 18)}</span>
       <span class="lname">Novo</span>
     </button>` : '');
@@ -2157,15 +2185,33 @@ function showBusy(on, title = 'Finalizando seu vídeo…') {
 
 // ================================================================== export
 
-const EXP = { start: 0, intro: false, tracks: 0 };
+const EXP = { start: 0, intro: false, tracks: 0, running: false, background: false, project: null };
 const PHASE_LABEL = {
   audio: () => 'Analisando e nivelando o áudio…',
   video: () => `Cortando${EXP.intro ? ', adicionando a intro' : ''} e comprimindo o vídeo final…`,
+  mux: () => 'Finalizando o arquivo…',
   camera: () => 'Comprimindo o arquivo da câmera…',
   screen: () => 'Comprimindo o arquivo da tela…',
 };
 
+// Runs in the background if asked ("Continuar usando o app"): the overlay
+// gives way to a small progress pill and the app stays usable meanwhile.
+function sendExportToBackground() {
+  if (!EXP.running) return;
+  EXP.background = true;
+  $('#export-overlay').hidden = true;
+  $('#exp-pill').hidden = false;
+  if (cutter.isOpen && cutter.p === EXP.project) cutter.close();
+}
+
 async function exportProject(project, { seq, removed, inserts, audioDelay, intro, transition, title, markers }) {
+  if (EXP.running) {
+    toast('Já tem um vídeo sendo exportado. Este pode ser exportado assim que ele terminar.', 'info', 6000);
+    return false;
+  }
+  EXP.running = true;
+  EXP.background = false;
+  EXP.project = project;
   EXP.start = 0;
   EXP.intro = !!intro;
   EXP.tracks = (project.tracks || []).length;
@@ -2197,7 +2243,7 @@ async function exportProject(project, { seq, removed, inserts, audioDelay, intro
       hasAudio: project.hasAudio !== false,
       trashOriginals: project.original && !prefs.keepOriginal,
     });
-    if (cutter.isOpen) cutter.close();
+    if (cutter.isOpen && cutter.p === project) cutter.close();
     // The title typed in the editor names the lesson folder/files and the MDE lesson.
     let folder = project.folder || null;
     let lessonTitle = (title || project.title || '').trim();
@@ -2215,7 +2261,16 @@ async function exportProject(project, { seq, removed, inserts, audioDelay, intro
     gallery.markStale();
     let mdeStarted = false;
     if (folder && prefs.mdeAuto && mdeInfo.hasKey) mdeStarted = !!(await sendToMde(folder, res.path, lessonTitle || project.title));
-    showResult(res, project, { folder, title: lessonTitle || project.title, mdeStarted });
+    const lesson = { folder, title: lessonTitle || project.title, mdeStarted };
+    if (!document.hasFocus()) {
+      try { new Notification('Vídeo exportado', { body: lesson.title || '', silent: true }).onclick = () => window.focus(); } catch { /* notifications off */ }
+    }
+    // Busy with something else (recording, editing, a dialog)? A toast, not a modal.
+    if (EXP.background && (R.state !== 'idle' || cutter.isOpen || $$('.backdrop').some((b) => !b.hidden))) {
+      toast(`“${lesson.title}” foi exportado.`, 'ok', 12000, { label: 'Ver', onClick: () => showResult(res, project, lesson) });
+    } else {
+      showResult(res, project, lesson);
+    }
     return true;
   } catch (err) {
     const msg = cleanError(err);
@@ -2223,17 +2278,22 @@ async function exportProject(project, { seq, removed, inserts, audioDelay, intro
       toast('Exportação cancelada. Nada foi perdido.');
     } else {
       toast(`Não foi possível exportar o vídeo. ${msg.slice(0, 400)}`, 'error', 15000);
-      if (!cutter.isOpen) cutter.open(project);
+      if (!cutter.isOpen && R.state === 'idle') cutter.open(project);
     }
     return false;
   } finally {
+    EXP.running = false;
+    EXP.background = false;
+    EXP.project = null;
     $('#export-overlay').hidden = true;
+    $('#exp-pill').hidden = true;
   }
 }
 
 function setExportProgress({ phase, overall = 0 }) {
   $('#exp-fill').style.width = `${(overall * 100).toFixed(1)}%`;
   $('#exp-pct').textContent = `${Math.floor(overall * 100)}%`;
+  $('#exp-pill-pct').textContent = `Exportando ${Math.floor(overall * 100)}%`;
   $('#exp-phase').textContent = (PHASE_LABEL[phase] || PHASE_LABEL.video)();
   const now = performance.now();
   if (!EXP.start) EXP.start = now;
@@ -2458,8 +2518,10 @@ function bindStudio() {
       openLayoutMenu(more.dataset.menu, more);
       return;
     }
-    if (e.target.closest('[data-add]')) {
-      addLayout();
+    const add = e.target.closest('[data-add]');
+    if (add) {
+      e.stopPropagation();
+      openPresetMenu(add);
       return;
     }
     const card = e.target.closest('[data-layout]');
@@ -2491,7 +2553,7 @@ function bindStudio() {
     else if (act === 'delete') deleteLayout(id);
   });
   document.addEventListener('pointerdown', (e) => {
-    if (!e.target.closest('#layout-menu, [data-menu]')) closeLayoutMenu();
+    if (!e.target.closest('#layout-menu, #preset-menu, [data-menu], [data-add]')) closeLayoutMenu();
   });
   $('#inspector').addEventListener('scroll', closeLayoutMenu);
 
@@ -2546,6 +2608,21 @@ function bindStudio() {
   $('#btn-stop').addEventListener('click', () => stopRecording());
   $('#btn-pause').addEventListener('click', togglePause);
   $('#exp-cancel').addEventListener('click', () => api.exporter.cancel());
+  $('#exp-bg').addEventListener('click', sendExportToBackground);
+  $('#preset-menu').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-preset]');
+    if (!b) return;
+    closeLayoutMenu();
+    if (b.dataset.preset) addFromPreset(b.dataset.preset);
+    else addLayout();
+  });
+  $('#exp-pill').addEventListener('click', () => {
+    if (!EXP.running || R.state !== 'idle') return;
+    closeModals();
+    EXP.background = false;
+    $('#exp-pill').hidden = true;
+    $('#export-overlay').hidden = false;
+  });
 
   document.addEventListener('keydown', (e) => {
     if (cutter.isOpen) return; // the editor has its own shortcuts
