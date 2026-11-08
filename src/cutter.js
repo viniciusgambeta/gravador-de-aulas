@@ -738,22 +738,44 @@ export class Cutter {
     this.renderFillerPop();
   }
 
+  // Hesitations still in the video (one may have been cut by hand meanwhile).
+  liveFillers() {
+    return (this.fillers || []).filter(([a, b]) => !this.removed.some(([x, y]) => a < y && b > x));
+  }
+
   renderFillerPop() {
     const sens = $('#cut-filler-sens');
     sens.style.setProperty('--p', `${sens.value * 100}%`);
-    $('#cut-filler-val').textContent = sens.value < 0.34 ? 'Baixa' : sens.value < 0.67 ? 'Média' : 'Alta';
-    const n = (this.fillers || []).length;
-    const total = (this.fillers || []).reduce((s, [a, b]) => s + (b - a), 0);
-    $('#cut-filler-result').innerHTML = this.fillers == null
-      ? (this.sel ? 'Pronto para procurar sons parecidos com a seleção.' : 'Dica: selecione um “ééé” para procurar os parecidos.')
-      : n ? `<b>${n}</b> ${n === 1 ? 'trecho marcado' : 'trechos marcados'} em rosa · ${fmtLen(total)}` : 'Nada encontrado com essa sensibilidade.';
+    $('#cut-filler-val').textContent = sens.value < 0.34 ? 'Poucos' : sens.value < 0.67 ? 'Médio' : 'Muitos';
+    const list = this.liveFillers();
+    const n = list.length;
+    const total = list.reduce((s, [a, b]) => s + (b - a), 0);
+    const like = this.fillerExample ? n - 1 : n;
+    let text;
+    if (this.fillers == null) text = this.sel ? 'Pronto para procurar sons parecidos com a seleção.' : 'Dica: selecione um “ééé” para procurar os parecidos.';
+    else if (this.fillerExample) text = like > 0 ? `Seu exemplo + <b>${like}</b> ${like === 1 ? 'parecido' : 'parecidos'} em rosa · ${fmtLen(total)}` : 'Nenhum parecido. Arraste para “Muitos” para ver mais.';
+    else text = n ? `<b>${n}</b> ${n === 1 ? 'som arrastado' : 'sons arrastados'} em rosa · ${fmtLen(total)}` : 'Nada encontrado. Arraste para “Muitos” para ver mais.';
+    $('#cut-filler-result').innerHTML = text;
     $('#cut-filler-like').disabled = !this.sel;
     $('#cut-filler-apply').disabled = !n;
   }
 
+  // The cut also takes the pause around the sound, leaving the same air as
+  // "Remover pausas": no gap twice as long is left where the "ééé" was.
+  widen(va, vb, gaps, pad) {
+    const before = gaps.find(([, e]) => e >= va - 0.1 && e <= va + 0.06);
+    const after = gaps.find(([s]) => s >= vb - 0.06 && s <= vb + 0.1);
+    return [
+      before ? Math.min(va, before[0] + pad) : va,
+      after ? Math.max(vb, after[1] - pad) : vb,
+    ];
+  }
+
+  // useExample: true = the selection; 'again' = the example used last time.
   async findFillers(useExample) {
     let example = null;
-    if (useExample) {
+    if (useExample === 'again') example = this.fillerExample;
+    else if (useExample) {
       const a = this.sel && this.srcOf(this.sel.a);
       const b = this.sel && this.srcOf(Math.max(this.sel.a, this.sel.b - 1e-3));
       if (a == null || b == null || b - a < 0.12 || b - a > 5) {
@@ -772,16 +794,45 @@ export class Cutter {
     }
     this.fillerExample = example;
     const found = findHesitations(this.timbre, { example, sensitivity: Number($('#cut-filler-sens').value) });
-    this.fillers = found
-      .map(([a, b]) => [this.snap(a), this.snap(Math.min(b, this.duration))])
-      .filter(([a, b]) => !this.removed.some(([x, y]) => a < y && b > x));
+    // The example itself stays exactly as it was selected.
+    if (example) found.push(example);
+    const gaps = this.silences(0.05);
+    const pad = Number($('#cut-pause-pad').value) || 0.15;
+    // Each one: [cut start, cut end, sound start, sound end].
+    const list = [];
+    for (const [va, vb] of found.sort((x, y) => x[0] - y[0])) {
+      if (this.removed.some(([x, y]) => va < y && vb > x)) continue;
+      const [a, b] = this.widen(va, vb, gaps, pad);
+      const it = [this.snap(a), this.snap(Math.min(b, this.duration)), va, vb];
+      const last = list[list.length - 1];
+      if (last && it[0] <= last[1]) {
+        last[1] = Math.max(last[1], it[1]);
+        last[3] = Math.max(last[3], vb);
+      } else list.push(it);
+    }
+    this.fillers = list;
     this.sel = null;
     this.renderFillerPop();
     this.renderAll();
   }
 
+  // X on a pink one: not a hesitation; off the list, on to the next.
+  dismissFiller() {
+    if (!this.sel || !this.fillers) return;
+    const mid = this.srcOf((this.sel.a + this.sel.b) / 2);
+    const i = mid == null ? -1 : this.fillers.findIndex(([a, b]) => mid >= a && mid <= b);
+    if (i < 0) return;
+    this.fillers = this.fillers.filter((_, j) => j !== i);
+    if (!this.fillerPop.hidden) this.renderFillerPop();
+    if (this.liveFillers().length || this.markers.length) this.gotoNext(1);
+    else {
+      this.sel = null;
+      this.renderAll();
+    }
+  }
+
   removeFillers() {
-    const list = this.fillers || [];
+    const list = this.liveFillers();
     if (!list.length) return;
     const total = list.reduce((s, [a, b]) => s + (b - a), 0);
     this.fillers = null;
@@ -1223,7 +1274,7 @@ export class Cutter {
     } catch { /* private storage */ }
     $('#cut-fillers').addEventListener('click', () => (this.fillerPop.hidden ? this.openFillerPop() : this.closePops()));
     $('#cut-filler-sens').addEventListener('input', () => {
-      if (this.fillers) this.findFillers(!!this.fillerExample);
+      if (this.fillers) this.findFillers(this.fillerExample ? 'again' : false);
       else this.renderFillerPop();
     });
     $('#cut-filler-auto').addEventListener('click', () => this.findFillers(false));
@@ -1362,6 +1413,7 @@ export class Cutter {
     else if (!e.ctrlKey && lower === 't') this.transitionAtPlayhead();
     else if (!e.ctrlKey && lower === 'm') this.addMarker();
     else if (!e.ctrlKey && lower === 'n') this.gotoNext(e.shiftKey ? -1 : 1);
+    else if (!e.ctrlKey && lower === 'x') this.dismissFiller();
     else if (!e.ctrlKey && (k === '+' || k === '=')) this.zoomAt(1.6, this.xOf(this.t));
     else if (!e.ctrlKey && k === '-') this.zoomAt(1 / 1.6, this.xOf(this.t));
     else if (!e.ctrlKey && k === '0') this.setPps(this.fitPps(), 0);
@@ -1505,6 +1557,7 @@ export class Cutter {
     $('#cut-undo').disabled = !this.history.length;
     $('#cut-redo').disabled = !this.future.length;
     $('#cut-transition').classList.toggle('muted', !this.trans);
+    if (!this.fillerPop.hidden) this.renderFillerPop(); // a selection made with it open
     const marks = this.markers.filter((m) => this.outOfSrc(m) != null).length;
     $('#cut-marks-n').textContent = marks ? String(marks) : '';
     $('#cut-marks').title = marks
@@ -1778,15 +1831,20 @@ export class Cutter {
     }
 
     // hesitations found ("ééé"), in pink
+    // (strong over the sound itself, lighter over the pause cut with it)
     if (this.fillers) {
-      for (const [a, b] of this.fillers) {
+      for (const [a, b, va = a, vb = b] of this.fillers) {
         const o = this.outOfSrc(a);
         if (o == null) continue;
         const x0 = (o - v0) * pps;
         const x1 = (o + (b - a) - v0) * pps;
         if (x1 < 0 || x0 > W) continue;
-        ctx.fillStyle = 'rgba(255,92,200,0.26)';
+        const s0 = (o + (Math.max(va, a) - a) - v0) * pps;
+        const s1 = (o + (Math.min(vb, b) - a) - v0) * pps;
+        ctx.fillStyle = 'rgba(255,92,200,0.12)';
         ctx.fillRect(x0, top, Math.max(2, x1 - x0), th);
+        ctx.fillStyle = 'rgba(255,92,200,0.26)';
+        ctx.fillRect(s0, top, Math.max(2, s1 - s0), th);
         ctx.fillStyle = '#ff5cc8';
         ctx.fillRect(x0, top + th - 3, Math.max(2, x1 - x0), 3);
       }
