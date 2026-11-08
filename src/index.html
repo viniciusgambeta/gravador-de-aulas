@@ -545,6 +545,8 @@
         <div class="cut-rate-flag" id="cut-rate-flag" hidden>2×</div>
         <video id="cut-video-t" preload="auto"></video>
         <div class="cut-removed-flag" id="cut-removed-flag" hidden><i data-icon="scissors" data-size="14"></i> Este trecho será removido</div>
+        <div class="cut-blurs" id="cut-blurs"></div>
+        <div class="cut-blur-flag" id="cut-blur-flag" hidden><i data-icon="eyeOff" data-size="14"></i> Arraste sobre o vídeo a área a desfocar · Esc cancela</div>
       </div>
     </div>
 
@@ -601,6 +603,7 @@
             </div>
           </div>
         </div>
+        <button class="btn sm" id="cut-blur" title="Desfoca uma área do vídeo, como uma senha ou chave de API (B)"><i data-icon="eyeOff" data-size="15"></i> Desfocar</button>
         <button class="btn sm" id="cut-marks"><i data-icon="flag" data-size="15"></i> Erros <span class="count" id="cut-marks-n"></span></button>
         <span class="divider"></span>
         <button class="btn ghost sm icon" id="cut-undo" title="Desfazer (Ctrl+Z)"><i data-icon="undo" data-size="16"></i></button>
@@ -626,7 +629,7 @@
         </div>
       </div>
     </div>
-    <p class="cut-hint"><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> volta · pausa · acelera · <b>Arraste</b> para selecionar (gruda entre as palavras; <kbd>Alt</kbd> solta) e <kbd>Del</kbd> remove · <kbd>N</kbd> próximo erro/vício · <kbd>M</kbd> marca · <kbd>+</kbd> <kbd>−</kbd> <kbd>Z</kbd> zoom · <kbd>Enter</kbd> ouve a emenda · <kbd>T</kbd> transição</p>
+    <p class="cut-hint"><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> volta · pausa · acelera · <b>Arraste</b> para selecionar (gruda entre as palavras; <kbd>Alt</kbd> solta) e <kbd>Del</kbd> remove · <kbd>N</kbd> próximo erro/vício · <kbd>M</kbd> marca · <kbd>+</kbd> <kbd>−</kbd> <kbd>Z</kbd> zoom · <kbd>Enter</kbd> ouve a emenda · <kbd>T</kbd> transição · <kbd>B</kbd> desfoca</p>
   </section>
 
   <!-- ============================================================ export progress -->

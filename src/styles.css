@@ -1123,3 +1123,27 @@ body.in-gallery .title-actions .divider { display: none; }
 /* hesitation finder: how much it has learned */
 .pop-result .pop-note { display: block; margin-top: 6px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
 .pop-result .pop-note kbd { font-size: 10.5px; }
+
+/* blurred areas (passwords, API keys) over the editor's video */
+.cut-blurs { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
+.cut-blurs.drawing { pointer-events: auto; cursor: crosshair; }
+.cut-blurs.dragging { pointer-events: auto; }
+.blur-box {
+  position: absolute; pointer-events: auto; cursor: pointer; border-radius: 3px;
+  -webkit-backdrop-filter: blur(var(--r, 12px)); backdrop-filter: blur(var(--r, 12px));
+  background: rgba(14, 16, 22, .12); box-shadow: 0 0 0 1px rgba(255, 255, 255, .28);
+}
+.blur-box.sel { cursor: move; box-shadow: 0 0 0 2px #3ec7ff, 0 0 0 5px rgba(62, 199, 255, .22); }
+.blur-box.drawing { box-shadow: 0 0 0 2px #3ec7ff; pointer-events: none; }
+.blur-box .h { position: absolute; width: 12px; height: 12px; border-radius: 50%; background: #3ec7ff; border: 2px solid #fff; display: none; }
+.blur-box.sel .h { display: block; }
+.blur-box .h.nw { left: -7px; top: -7px; cursor: nwse-resize; }
+.blur-box .h.ne { right: -7px; top: -7px; cursor: nesw-resize; }
+.blur-box .h.sw { left: -7px; bottom: -7px; cursor: nesw-resize; }
+.blur-box .h.se { right: -7px; bottom: -7px; cursor: nwse-resize; }
+.cut-blur-flag {
+  position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 5;
+  display: flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px;
+  background: rgba(24, 140, 200, .94); color: #fff; font: 600 12.5px var(--font); pointer-events: none; white-space: nowrap;
+}
+#cut-blur.active { background: rgba(62, 199, 255, .18); border-color: #3ec7ff; color: #fff; }

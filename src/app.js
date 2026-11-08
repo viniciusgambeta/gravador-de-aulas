@@ -2204,7 +2204,7 @@ function sendExportToBackground() {
   if (cutter.isOpen && cutter.p === EXP.project) cutter.close();
 }
 
-async function exportProject(project, { seq, removed, inserts, audioDelay, intro, transition, title, markers }) {
+async function exportProject(project, { seq, removed, inserts, audioDelay, intro, transition, title, markers, blurs }) {
   if (EXP.running) {
     toast('Já tem um vídeo sendo exportado. Este pode ser exportado assim que ele terminar.', 'info', 6000);
     return false;
@@ -2232,6 +2232,7 @@ async function exportProject(project, { seq, removed, inserts, audioDelay, intro
       screenCrop: project.screenCrop || null,
       inserts: inserts || [],
       markers: markers || project.markers || [],
+      blurs: blurs || [],
       audioDelay: Number.isFinite(audioDelay) ? audioDelay : prefs.audioDelay,
       intro,
       transition: transition || null,
@@ -2393,6 +2394,7 @@ function editItem(item) {
     audioDelay: Number.isFinite(e.audioDelay) ? e.audioDelay : undefined,
     preview: e.preview || null,
     markers: e.markers || [],
+    blurs: e.blurs || [],
     tracks: e.tracks,
     stereo: item.stereo,
     hasAudio: item.hasAudio,

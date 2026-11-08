@@ -24,6 +24,8 @@ const $ = (s, root = document) => root.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const RULER = 24;
 const STRIP = 30; // filmstrip under the ruler (once thumbnails exist)
+const LANE = 14; // blurred areas, under the filmstrip (when there are any)
+const BLUE = '#3ec7ff';
 const MAX_PPS = 400;
 const BIN = 0.02; // waveform resolution (s)
 const SPEEDS = [1, 1.5, 2, 3, 4];
@@ -62,6 +64,9 @@ export class Cutter {
     this.pop = $('#cut-pause-pop');
     this.syncPop = $('#cut-sync-pop');
     this.fillerPop = $('#cut-filler-pop');
+    this.blurLayer = $('#cut-blurs');
+    this.blurFlag = $('#cut-blur-flag');
+    this.blurs = [];
     this.sheetImgs = [];
     this.p = null;
     this.pps = 10;
@@ -110,6 +115,10 @@ export class Cutter {
     this.trans = this.getTransition(project);
     this.audioDelay = Number.isFinite(project.audioDelay) ? project.audioDelay : this.getAudioDelay();
     this.markers = [...(project.markers || [])].sort((a, b) => a - b);
+    this.blurs = (project.blurs || []).map((b) => ({ ...b }));
+    this.blurSel = null;
+    this.blurDrag = null;
+    this.endBlurDraw();
     this.fillers = null;
     this.timbre = null;
     this.levelsCache = null;
@@ -196,6 +205,7 @@ export class Cutter {
   }
 
   close() {
+    this.endBlurDraw();
     this.pause();
     for (const v of [...this.players, this.clip, this.audio]) {
       v.removeAttribute('src');
@@ -422,13 +432,21 @@ export class Cutter {
   // ---------------------------------------------------------------- edits (with undo)
 
   snapshot() {
-    return JSON.stringify({ removed: this.removed, inserts: this.inserts });
+    return JSON.stringify({ removed: this.removed, inserts: this.inserts, blurs: this.blurs });
+  }
+
+  pushHistory(snap) {
+    this.history.push(snap);
+    if (this.history.length > 200) this.history.shift();
+    this.future = [];
   }
 
   restoreSnapshot(json) {
     const s = JSON.parse(json);
     this.removed = s.removed;
     this.inserts = s.inserts;
+    this.blurs = s.blurs || [];
+    if (!this.blurs.some((b) => b.id === this.blurSel)) this.blurSel = null;
     this.sel = null;
     this.focus = -1;
     this.afterEdit(this.t);
@@ -534,7 +552,7 @@ export class Cutter {
     this.saveTimer = setTimeout(() => {
       if (this.p !== project) return;
       this.api.saveProject(project.folder, {
-        removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, title: this.title(),
+        removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, blurs: this.blurs, title: this.title(),
       }).catch(() => {});
     }, 1200);
   }
@@ -1294,6 +1312,9 @@ export class Cutter {
       else if (act === 'clear') { this.sel = null; this.renderAll(); }
       else if (act === 'restore') this.restoreSeam(seam);
       else if (act === 'transition' && seam) this.toggleTransition(seam);
+      else if (act === 'blur-del') this.deleteBlur(this.blurSel);
+      else if (act === 'blur-auto') this.autoBlurSpan(this.blurSel, this.srcOf(this.t));
+      else if (act === 'blur-off') { this.blurSel = null; this.renderAll(); }
     });
 
     $('#cut-play').addEventListener('click', () => this.togglePlay());
@@ -1334,6 +1355,13 @@ export class Cutter {
     $('#cut-filler-apply').addEventListener('click', () => this.removeFillers());
     $('#cut-filler-clear').addEventListener('click', () => { this.fillers = null; this.fillerExample = null; this.closePops(); this.renderAll(); });
     $('#cut-marks').addEventListener('click', () => this.gotoNext(1));
+    $('#cut-blur').addEventListener('click', () => {
+      if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); } else this.startBlurDraw();
+    });
+    this.blurLayer.addEventListener('pointerdown', (e) => this.blurDown(e));
+    this.blurLayer.addEventListener('pointermove', (e) => this.blurMove(e));
+    this.blurLayer.addEventListener('pointerup', (e) => this.blurUp(e));
+    this.blurLayer.addEventListener('pointercancel', (e) => this.blurUp(e));
     $('#cut-pause-apply').addEventListener('click', () => this.applyPauses());
     $('#cut-pause-cancel').addEventListener('click', () => this.closePops());
     $('#cut-undo').addEventListener('click', () => this.undo());
@@ -1365,7 +1393,22 @@ export class Cutter {
     if (y > this.viewH) return; // native scrollbar
     this.closePops();
     const t = this.tOf(x);
-    if (y < RULER) {
+    const laneY = this.laneY();
+    if (this.blurs.length && y >= laneY && y < laneY + LANE) {
+      const hit = this.blurHit(x);
+      if (hit && hit.edge) {
+        this.blurSel = hit.b.id;
+        this.sel = null;
+        this.focus = -1;
+        if (this.playing) this.pause();
+        this.drag = { mode: 'blurEdge', id: hit.b.id, edge: hit.edge, before: this.snapshot(), moved: false };
+        this.renderAll();
+      } else {
+        this.drag = { mode: 'blurPick' };
+        if (hit) this.selectBlur(hit.b.id);
+        else { this.blurSel = null; this.renderAll(); }
+      }
+    } else if (y < RULER) {
       this.drag = { mode: 'scrub' };
       this.seek(t);
     } else if (this.sel && Math.abs(x - this.xOf(this.sel.a)) < 7) {
@@ -1386,14 +1429,26 @@ export class Cutter {
     this.showThumb(x, t);
     const d = this.drag;
     if (!d) {
+      const laneY = this.laneY();
+      const lane = this.blurs.length && y >= laneY && y < laneY + LANE ? this.blurHit(x) : null;
       const nearEdge = this.sel && y >= RULER && (Math.abs(x - this.xOf(this.sel.a)) < 7 || Math.abs(x - this.xOf(this.sel.b)) < 7);
       const nearSeam = y >= RULER && this.seamAt(x) >= 0;
-      this.scroller.style.cursor = y < RULER ? 'pointer' : nearEdge ? 'ew-resize' : nearSeam ? 'pointer' : 'text';
+      this.scroller.style.cursor = lane ? (lane.edge ? 'ew-resize' : 'pointer') : y < RULER ? 'pointer' : nearEdge ? 'ew-resize' : nearSeam ? 'pointer' : 'text';
       this.requestDraw(false);
       return;
     }
     if (d.mode === 'scrub') {
       this.seek(t);
+    } else if (d.mode === 'blurEdge') {
+      const b = this.blurs.find((z) => z.id === d.id);
+      const src = this.srcOf(this.snapOut(t));
+      if (!b || src == null) return;
+      d.moved = true;
+      if (d.edge === 'a') b.a = Math.min(src, b.b - 0.1);
+      else b.b = Math.max(src, b.a + 0.1);
+      this.seek(t); // shows the picture at that end
+      this.renderBubble();
+      this.requestDraw();
     } else if (d.mode === 'edge') {
       const v = e.altKey ? this.snapOut(t) : this.snapQuiet(t);
       if (d.edge === 'a') this.sel.a = v;
@@ -1420,7 +1475,16 @@ export class Cutter {
     if (!d) return;
     this.drag = null;
     try { this.scroller.releasePointerCapture(e.pointerId); } catch { /* released */ }
+    if (d.mode === 'blurEdge' || d.mode === 'blurPick') {
+      if (d.moved) {
+        this.pushHistory(d.before);
+        this.saveSoon();
+      }
+      this.renderAll();
+      return;
+    }
     if (d.mode === 'select' && !d.moved) {
+      this.blurSel = null;
       const { x } = this.local(e);
       this.sel = null;
       this.focus = this.seamAt(x);
@@ -1457,6 +1521,7 @@ export class Cutter {
     else if (k === 'End') this.seek(this.outDur);
     else if (k === 'Delete' || k === 'Backspace') {
       if (this.sel) this.removeSelection();
+      else if (this.blurSel) this.deleteBlur(this.blurSel);
       else if (this.focus >= 0) this.restoreSeam(this.seams[this.focus]);
     } else if (e.ctrlKey && lower === 'z' && !e.shiftKey) this.undo();
     else if (e.ctrlKey && (lower === 'y' || (lower === 'z' && e.shiftKey))) this.redo();
@@ -1466,6 +1531,9 @@ export class Cutter {
     else if (!e.ctrlKey && lower === 'm') this.addMarker();
     else if (!e.ctrlKey && lower === 'n') this.gotoNext(e.shiftKey ? -1 : 1);
     else if (!e.ctrlKey && lower === 'x') this.dismissFiller();
+    else if (!e.ctrlKey && lower === 'b') {
+      if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); } else this.startBlurDraw();
+    }
     else if (!e.ctrlKey && (k === '+' || k === '=')) this.zoomAt(1.6, this.xOf(this.t));
     else if (!e.ctrlKey && k === '-') this.zoomAt(1 / 1.6, this.xOf(this.t));
     else if (!e.ctrlKey && k === '0') this.setPps(this.fitPps(), 0);
@@ -1474,7 +1542,9 @@ export class Cutter {
     else if (!e.ctrlKey && lower === 'i') this.markSel('a');
     else if (!e.ctrlKey && lower === 'o') this.markSel('b');
     else if (k === 'Escape') {
-      if (!this.pop.hidden || !this.syncPop.hidden || !this.fillerPop.hidden) this.closePops();
+      if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); }
+      else if (this.blurSel) { this.blurSel = null; this.renderAll(); }
+      else if (!this.pop.hidden || !this.syncPop.hidden || !this.fillerPop.hidden) this.closePops();
       else { this.sel = null; this.focus = -1; this.renderAll(); }
     } else handled = false;
     if (handled) {
@@ -1549,6 +1619,10 @@ export class Cutter {
   }
 
   async exportNow() {
+    this.endBlurDraw();
+    if (this.blurs.length && (this.p.tracks || []).some((t) => t.key === 'screen')) {
+      this.toast('Atenção: o desfoque vale para o vídeo final. O arquivo separado da tela sai sem desfoque.', 'info', 9000);
+    }
     this.releaseMedia();
     const ok = await this.onExport(this.p, {
       seq: this.exportSeq(),
@@ -1556,6 +1630,7 @@ export class Cutter {
       inserts: this.inserts,
       audioDelay: this.audioDelay,
       markers: this.markers,
+      blurs: this.blurs.map(({ id, a, b, x, y, w, h }) => ({ id, a, b, x, y, w, h })),
       title: this.title(),
       intro: this.useIntro ? this.intro : null,
       transition: this.seq.some((it) => it.t === 'x') ? this.trans : null,
@@ -1566,7 +1641,7 @@ export class Cutter {
   async leave() {
     // Recordings keep their edits as a draft: nothing to lose, no question asked.
     if (this.p.folder) {
-      await this.api.saveProject(this.p.folder, { removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, title: this.title() }).catch(() => {});
+      await this.api.saveProject(this.p.folder, { removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, blurs: this.blurs, title: this.title() }).catch(() => {});
       this.close();
       this.onClose('draft');
       return;
@@ -1598,6 +1673,240 @@ export class Cutter {
     this.onClose('discarded');
   }
 
+  // ---------------------------------------------------------------- blurred areas
+  // A box over the video (a password, an API key) hidden for a stretch of
+  // time. Drawn on the picture; its time is found on its own (while that part
+  // of the screen stays the same) or taken from the selection; adjusted on the
+  // blue lane of the timeline. Times are source times, like the cuts.
+
+  startBlurDraw() {
+    if (!this.p) return;
+    if (this.srcOf(this.t) == null) {
+      this.toast('Pare a agulha num trecho da aula (fora da transição) para desenhar o desfoque.', 'info', 5000);
+      return;
+    }
+    this.pause();
+    this.closePops();
+    this.blurDrawing = true;
+    this.blurLayer.classList.add('drawing');
+    this.blurFlag.hidden = false;
+    $('#cut-blur').classList.add('active');
+  }
+
+  endBlurDraw() {
+    this.blurDrawing = false;
+    this.blurLayer.classList.remove('drawing');
+    this.blurFlag.hidden = true;
+    $('#cut-blur').classList.remove('active');
+  }
+
+  // Output spans of a blur (it may run across cuts).
+  blurOut(b) {
+    const out = [];
+    for (const it of this.seq) {
+      if (it.t !== 's') continue;
+      const a = Math.max(b.a, it.a);
+      const z = Math.min(b.b, it.b);
+      if (z > a) out.push([it.o0 + (a - it.a), it.o0 + (z - it.a)]);
+    }
+    return out;
+  }
+
+  laneY() {
+    return RULER + 2 + (this.thumbs && this.thumbs.sheets.length ? STRIP : 0);
+  }
+
+  // The blur under x on the lane, and whether an end of it is grabbed.
+  blurHit(x) {
+    const t = this.tOf(x);
+    for (const b of [...this.blurs].reverse()) {
+      const spans = this.blurOut(b);
+      if (!spans.length) continue;
+      if (Math.abs(x - this.xOf(spans[0][0])) < 6) return { b, edge: 'a' };
+      if (Math.abs(x - this.xOf(spans[spans.length - 1][1])) < 6) return { b, edge: 'b' };
+      if (spans.some(([o0, o1]) => t >= o0 && t <= o1)) return { b, edge: null };
+    }
+    return null;
+  }
+
+  selectBlur(id, show = true) {
+    this.blurSel = id;
+    this.sel = null;
+    this.focus = -1;
+    const b = this.blurs.find((x) => x.id === id);
+    const src = this.srcOf(this.t);
+    if (b && show && (src == null || src < b.a || src > b.b)) {
+      const spans = this.blurOut(b);
+      if (spans.length) this.seek(spans[0][0] + 1 / this.fps);
+    }
+    this.renderAll();
+  }
+
+  deleteBlur(id) {
+    if (!this.blurs.some((b) => b.id === id)) return;
+    this.pushHistory(this.snapshot());
+    this.blurs = this.blurs.filter((b) => b.id !== id);
+    this.blurSel = null;
+    this.saveSoon();
+    this.renderAll();
+    this.toast('Desfoque removido. Ctrl+Z desfaz.', 'ok', 2500);
+  }
+
+  async addBlur(rect) {
+    const src = this.srcOf(this.t);
+    if (src == null) return;
+    const r4 = (v) => Math.round(v * 10000) / 10000;
+    let a = null;
+    let b = null;
+    if (this.sel) {
+      a = this.srcOf(this.sel.a);
+      b = this.srcOf(Math.max(this.sel.a, this.sel.b - 1e-3));
+    }
+    const fromSel = a != null && b != null && b > a;
+    if (!fromSel) {
+      a = Math.max(0, src - 0.5);
+      b = Math.min(this.duration, src + 5);
+    }
+    const blur = { id: `d${Date.now().toString(36)}`, a, b, x: r4(rect.x), y: r4(rect.y), w: r4(rect.w), h: r4(rect.h) };
+    this.pushHistory(this.snapshot());
+    this.blurs = [...this.blurs, blur];
+    this.blurSel = blur.id;
+    this.sel = null;
+    this.focus = -1;
+    this.saveSoon();
+    this.renderAll();
+    if (fromSel) {
+      this.toast(`Área desfocada durante o trecho selecionado (${fmtLen(b - a)}).`, 'ok', 4000);
+      return;
+    }
+    await this.autoBlurSpan(blur.id, src, false);
+  }
+
+  // Stretches a blur over the time that part of the screen stays as it is
+  // at `src` (when the key shows up and when it goes away).
+  async autoBlurSpan(id, src, undoable = true) {
+    const project = this.p;
+    const blur = this.blurs.find((x) => x.id === id);
+    if (!blur) return;
+    const at = src != null && src >= blur.a && src <= blur.b ? src : (blur.a + blur.b) / 2;
+    const before = [blur.a, blur.b];
+    this.toast('Procurando quando essa área aparece e muda na tela…', 'info', 2500);
+    const r = await this.api.media.regionSpan({
+      file: project.path, preview: project.preview || null, t: this.vt(at), duration: this.duration + this.vOff,
+      rect: { x: blur.x, y: blur.y, w: blur.w, h: blur.h },
+    }).catch(() => null);
+    if (this.p !== project) return;
+    const cur = this.blurs.find((x) => x.id === id);
+    if (!cur || cur.a !== before[0] || cur.b !== before[1]) return; // gone or changed meanwhile
+    if (!r) {
+      this.toast(`Não consegui medir sozinho: o desfoque ficou com ${fmtLen(cur.b - cur.a)}. Ajuste as pontas na faixa azul da linha do tempo.`, 'info', 7000);
+      return;
+    }
+    if (undoable) this.pushHistory(this.snapshot());
+    cur.a = clamp(r.a - this.vOff, 0, this.duration);
+    cur.b = clamp(r.b - this.vOff, cur.a + 0.2, this.duration);
+    this.saveSoon();
+    this.renderAll();
+    this.toast(`Desfoque por ${fmtLen(cur.b - cur.a)}: enquanto essa área fica igual na tela. Ajuste as pontas na faixa azul se precisar.`, 'ok', 6500);
+  }
+
+  blurPoint(e) {
+    const r = this.blurLayer.getBoundingClientRect();
+    return { x: clamp((e.clientX - r.left) / r.width, 0, 1), y: clamp((e.clientY - r.top) / r.height, 0, 1) };
+  }
+
+  blurDown(e) {
+    if (e.button !== 0) return;
+    const p = this.blurPoint(e);
+    if (this.blurDrawing) {
+      this.blurDrag = { mode: 'draw', x0: p.x, y0: p.y, rect: { x: p.x, y: p.y, w: 0, h: 0 } };
+    } else {
+      const box = e.target.closest('[data-blur]');
+      const b = box && this.blurs.find((x) => x.id === box.dataset.blur);
+      if (!b) return;
+      if (this.blurSel !== b.id) this.selectBlur(b.id, false);
+      const handle = e.target.dataset.h;
+      this.blurDrag = { mode: handle ? 'resize' : 'move', handle, id: b.id, p0: p, orig: { ...b }, before: this.snapshot(), moved: false };
+    }
+    this.blurLayer.classList.add('dragging');
+    try { this.blurLayer.setPointerCapture(e.pointerId); } catch { /* not a live pointer */ }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  blurMove(e) {
+    const d = this.blurDrag;
+    if (!d) return;
+    const p = this.blurPoint(e);
+    if (d.mode === 'draw') {
+      d.rect = { x: Math.min(d.x0, p.x), y: Math.min(d.y0, p.y), w: Math.abs(p.x - d.x0), h: Math.abs(p.y - d.y0) };
+      this.renderBlurs(true);
+      return;
+    }
+    const b = this.blurs.find((x) => x.id === d.id);
+    if (!b) return;
+    const dx = p.x - d.p0.x;
+    const dy = p.y - d.p0.y;
+    if (!d.moved && Math.abs(dx) + Math.abs(dy) < 0.004) return;
+    d.moved = true;
+    const o = d.orig;
+    if (d.mode === 'move') {
+      b.x = clamp(o.x + dx, 0, 1 - o.w);
+      b.y = clamp(o.y + dy, 0, 1 - o.h);
+    } else {
+      let x0 = o.x;
+      let y0 = o.y;
+      let x1 = o.x + o.w;
+      let y1 = o.y + o.h;
+      if (d.handle.includes('w')) x0 = clamp(x0 + dx, 0, x1 - 0.01); else x1 = clamp(x1 + dx, x0 + 0.01, 1);
+      if (d.handle.includes('n')) y0 = clamp(y0 + dy, 0, y1 - 0.01); else y1 = clamp(y1 + dy, y0 + 0.01, 1);
+      Object.assign(b, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    }
+    this.renderBlurs(true);
+  }
+
+  blurUp(e) {
+    const d = this.blurDrag;
+    if (!d) return;
+    this.blurDrag = null;
+    this.blurLayer.classList.remove('dragging');
+    try { this.blurLayer.releasePointerCapture(e.pointerId); } catch { /* released */ }
+    if (d.mode === 'draw') {
+      this.endBlurDraw();
+      if (d.rect.w < 0.01 || d.rect.h < 0.01) {
+        this.renderBlurs(true);
+        return;
+      }
+      this.addBlur(d.rect);
+      return;
+    }
+    if (d.moved) {
+      const b = this.blurs.find((x) => x.id === d.id);
+      if (b) for (const k of ['x', 'y', 'w', 'h']) b[k] = Math.round(b[k] * 10000) / 10000;
+      this.pushHistory(d.before);
+      this.saveSoon();
+      this.renderAll();
+    }
+  }
+
+  // The boxes on the picture: those on at the playhead (and the one being drawn).
+  renderBlurs(force = false) {
+    if (!this.p) return;
+    const src = this.srcOf(this.t);
+    const on = src == null ? [] : this.blurs.filter((b) => src >= b.a && src <= b.b);
+    const d = this.blurDrag;
+    const sig = `${on.map((b) => `${b.id}:${b.x},${b.y},${b.w},${b.h}`).join('|')}#${this.blurSel}`;
+    if (!force && sig === this.blurSig) return;
+    this.blurSig = sig;
+    const H = this.blurLayer.clientHeight || 400;
+    const pos = (r) => `left:${r.x * 100}%;top:${r.y * 100}%;width:${r.w * 100}%;height:${r.h * 100}%`;
+    this.blurLayer.innerHTML = on.map((b) => `
+      <div class="blur-box${b.id === this.blurSel ? ' sel' : ''}" data-blur="${b.id}" title="Área desfocada: arraste para mover; Del remove" style="${pos(b)};--r:${Math.round(clamp(b.h * H * 0.35, 6, 24))}px">
+        <i class="h nw" data-h="nw"></i><i class="h ne" data-h="ne"></i><i class="h sw" data-h="sw"></i><i class="h se" data-h="se"></i>
+      </div>`).join('')
+      + (d && d.mode === 'draw' ? `<div class="blur-box drawing" style="${pos(d.rect)};--r:${Math.round(clamp(d.rect.h * H * 0.35, 6, 24))}px"></div>` : '');
+  }
+
   // ---------------------------------------------------------------- rendering
 
   renderAll() {
@@ -1610,6 +1919,7 @@ export class Cutter {
     $('#cut-redo').disabled = !this.future.length;
     $('#cut-transition').classList.toggle('muted', !this.trans);
     if (!this.fillerPop.hidden) this.renderFillerPop(); // a selection made with it open
+    this.renderBlurs(true);
     const marks = this.markers.filter((m) => this.outOfSrc(m) != null).length;
     $('#cut-marks-n').textContent = marks ? String(marks) : '';
     $('#cut-marks').title = marks
@@ -1626,6 +1936,7 @@ export class Cutter {
   renderTime() {
     if (!this.p) return;
     $('#cut-time').textContent = `${fmt(this.introDur() + this.t)} / ${fmt(this.finalDuration())}`;
+    this.renderBlurs();
   }
 
   renderSummary() {
@@ -1635,6 +1946,7 @@ export class Cutter {
     if (rem > 0) parts.push(`<span class="neg">−${fmtLen(rem)} cortados</span>`);
     if (nT) parts.push(`${nT} ${nT === 1 ? 'transição' : 'transições'}`);
     if (this.introDur()) parts.push(`intro ${fmtLen(this.introDur())}`);
+    if (this.blurs.length) parts.push(`${this.blurs.length} ${this.blurs.length === 1 ? 'desfoque' : 'desfoques'}`);
     $('#cut-summary').innerHTML = parts.join(' · ');
   }
 
@@ -1661,6 +1973,16 @@ export class Cutter {
         <button class="bub" data-act="restore">${icon('undo', 14)} Restaurar</button>` : ''}
         <button class="bub ${hasT ? '' : 'accent'}" data-act="transition">${icon(hasT ? 'x' : 'plus', 14)} ${hasT ? 'Tirar transição' : 'Transição'}</button>`;
       this.placeBubble(this.xOf(seam.o));
+    } else if (this.blurSel && this.blurs.some((x) => x.id === this.blurSel)) {
+      const blur = this.blurs.find((x) => x.id === this.blurSel);
+      const spans = this.blurOut(blur);
+      if (!spans.length) { b.hidden = true; return; }
+      b.innerHTML = `
+        <span class="bub-len">Desfoque · ${fmtLen(blur.b - blur.a)}</span>
+        <button class="bub" data-act="blur-auto" title="Estica até quando essa área muda na tela">${icon('wand', 14)} Achar duração</button>
+        <button class="bub danger" data-act="blur-del">${icon('trash', 14)} Remover <kbd>Del</kbd></button>
+        <button class="bub-x" data-act="blur-off" title="Fechar (Esc)">${icon('x', 14)}</button>`;
+      this.placeBubble((this.xOf(spans[0][0]) + this.xOf(spans[spans.length - 1][1])) / 2);
     } else {
       b.hidden = true;
     }
@@ -1763,11 +2085,34 @@ export class Cutter {
     const pps = this.pps;
     const v0 = this.viewStart;
     const strip = this.thumbs && this.thumbs.sheets.length ? STRIP : 0;
-    const top = RULER + 4 + strip;
+    const lane = this.blurs.length ? LANE : 0;
+    const top = RULER + 4 + strip + lane;
     const th = H - top - 6;
     const mid = top + th / 2;
     const font = '"Segoe UI Variable Text", "Segoe UI", sans-serif';
     ctx.clearRect(0, 0, W, H);
+
+    // blurred areas: a blue lane (each bar's ends can be dragged)
+    if (lane) {
+      const ly = this.laneY() + 1;
+      for (const b of this.blurs) {
+        const on = b.id === this.blurSel;
+        for (const [o0, o1] of this.blurOut(b)) {
+          const x0 = (o0 - v0) * pps;
+          const x1 = (o1 - v0) * pps;
+          if (x1 < 0 || x0 > W) continue;
+          ctx.fillStyle = on ? BLUE : 'rgba(62,199,255,0.55)';
+          ctx.beginPath();
+          ctx.roundRect(x0, ly, Math.max(3, x1 - x0), LANE - 4, 3);
+          ctx.fill();
+          if (on) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(Math.round(x0), ly, 2, LANE - 4);
+            ctx.fillRect(Math.round(x1) - 2, ly, 2, LANE - 4);
+          }
+        }
+      }
+    }
 
     // filmstrip: a frame every few pixels, to find a moment by eye. Tiles are
     // anchored to the timeline, so they don't swim while scrolling.

@@ -323,7 +323,7 @@ const cacheDir = () => path.join(app.getPath('userData'), 'previas');
 
 async function cacheEntry(kind, file, ext) {
   const st = await fsp.stat(file);
-  const hash = require('crypto').createHash('sha1').update(`${kind}|${file}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 16);
+  const hash = require('crypto').createHash('sha1').update(`${kind}|${path.normalize(file)}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 16);
   await fsp.mkdir(cacheDir(), { recursive: true });
   const p = path.join(cacheDir(), `${hash}-${kind}${ext}`);
   const now = new Date();
@@ -520,6 +520,101 @@ function waveform(file) {
       resolve({ rms: new Float32Array(rms).buffer, timbre: new Float32Array(timbre).buffer });
     });
   });
+}
+
+// Blur boxes: when does what is inside a box of the picture show up, and when
+// does it change? Read from the light preview copy (a keyframe every half
+// second, so only those are decoded) a little at a time: a minute each way
+// first, further only while the box still looks the same. Video times.
+async function regionSpan({ file, preview, t, rect, duration }) {
+  let src = preview && fs.existsSync(preview) ? preview : null;
+  if (!src) {
+    const p = await cacheEntry('previa', file, '.mp4').catch(() => null);
+    if (p && fs.existsSync(p)) src = p;
+  }
+  const light = !!src;
+  if (!src) src = file; // no light copy yet: the original, over a shorter stretch
+  const RATE = 2;
+  const CW = 128;
+  const CH = 32;
+  const SIZE = CW * CH;
+  const f = (v) => Math.min(1, Math.max(0, Number(v) || 0)).toFixed(5);
+  const crop = `crop=max(2\\,iw*${f(rect.w)}):max(2\\,ih*${f(rect.h)}):iw*${f(rect.x)}:ih*${f(rect.y)}`;
+  // The box, small and gray, RATE times a second from `from` for `len` s.
+  const grab = (from, len) => new Promise((resolve, reject) => {
+    const proc = spawn(ffmpegPath(), [
+      '-v', 'error', ...(light ? ['-skip_frame', 'nokey'] : []), '-ss', from.toFixed(3), '-i', src, '-t', len.toFixed(3), '-an',
+      '-vf', `fps=${RATE},${crop},scale=${CW}:${CH}:flags=area,format=gray`, '-f', 'rawvideo', 'pipe:1',
+    ], { windowsHide: true });
+    const chunks = [];
+    let err = '';
+    proc.stdout.on('data', (d) => chunks.push(d));
+    proc.stderr.on('data', (d) => { err += d; });
+    proc.on('error', reject);
+    proc.on('close', (code) => (code === 0 || chunks.length ? resolve(Buffer.concat(chunks)) : reject(new Error(lastLines(err)))));
+  });
+  const first = await grab(t, 1);
+  if (first.length < SIZE) return null;
+  const ref = Buffer.from(first.subarray(0, SIZE));
+  // Changed: much of what is written in the box is different from when it was
+  // drawn. Measured against the "ink" (pixels off the background), since a
+  // key is thin text on a plain background; the mouse passing over or a
+  // blinking cursor change only a little of it.
+  const bg = [...ref].sort((x, y) => x - y)[SIZE >> 1];
+  let ink = 0;
+  for (let k = 0; k < SIZE; k++) if (Math.abs(ref[k] - bg) > 24) ink++;
+  const base = Math.max(ink, SIZE * 0.04);
+  const differs = (buf, i) => {
+    let c = 0;
+    const o = i * SIZE;
+    for (let k = 0; k < SIZE; k++) if (Math.abs(buf[o + k] - ref[k]) > 24) c++;
+    return c / base > 0.4;
+  };
+  const end = duration || Infinity;
+  // A change that undoes itself within 4 s (a menu or a tooltip over it, a
+  // quick scroll and back) does not end it: the same thing is still there.
+  const comesBack = (D, i, dir) => {
+    for (let k = 1; k <= 8; k++) {
+      const j = i + dir * k;
+      if (j - 2 < 0 || j + 2 >= D.length) return false;
+      if (!D[j] && !D[j + dir] && !D[j + 2 * dir]) return true;
+    }
+    return false;
+  };
+  // Forward: it has changed when 3 samples in a row (1.5 s) differ.
+  let stop = null;
+  let from = t;
+  for (const len of light ? [60, 240, 600] : [60]) {
+    const buf = await grab(from, len);
+    const n = Math.floor(buf.length / SIZE);
+    const D = Array.from({ length: n }, (_, i) => differs(buf, i));
+    for (let i = 0; i + 2 < n && stop == null; i++) {
+      if (D[i] && D[i + 1] && D[i + 2] && !comesBack(D, i, 1)) stop = from + i / RATE;
+    }
+    if (stop == null && n < len * RATE - 2) stop = from + n / RATE; // the end of the video
+    if (stop != null) break;
+    from += len;
+  }
+  if (stop == null) stop = from;
+  // Backward, the same way.
+  let begin = null;
+  let to = t;
+  for (const len of light ? [60, 240] : [20]) {
+    const s0 = Math.max(0, to - len);
+    if (to - s0 < 0.5) { begin = s0; break; }
+    const buf = await grab(s0, to - s0);
+    const n = Math.floor(buf.length / SIZE);
+    const D = Array.from({ length: n }, (_, i) => differs(buf, i));
+    for (let i = n - 1; i - 2 >= 0 && begin == null; i--) {
+      if (D[i] && D[i - 1] && D[i - 2] && !comesBack(D, i, -1)) begin = s0 + (i + 1) / RATE;
+    }
+    if (begin == null && s0 === 0) begin = 0;
+    if (begin != null) break;
+    to = s0;
+  }
+  if (begin == null) begin = to;
+  // half a second of margin each way: a key is better hidden a bit early
+  return { a: Math.max(0, begin - 0.5), b: Math.min(end, stop + 0.5) };
 }
 
 function lastLines(text, n = 6) {
@@ -727,7 +822,30 @@ async function runExport(job) {
 
     // ---- video
     const vInputs = ['-i', job.source];
-    const vGraph = [`[0:v]fps=${fps}${n > 1 ? `,split=${n}` : ''}${segs.map((_, i) => `[v${i}]`).join('')}`];
+    // Blurred boxes (passwords, keys): a strong blur over each box while it
+    // is on, burned in before the cuts (their times are source times, in
+    // frames like the cuts).
+    const blurs = (job.blurs || []).filter((b) => b && b.b > b.a && b.w > 0 && b.h > 0);
+    let vGraph;
+    if (blurs.length) {
+      vGraph = [`[0:v]fps=${fps},${FIT},format=yuv420p,split=${blurs.length + 1}[bl0]${blurs.map((_, k) => `[bc${k}]`).join('')}`];
+      const px = (v, size) => Math.round((Math.min(1, Math.max(0, v)) * size) / 2) * 2;
+      blurs.forEach((b, k) => {
+        const bx = Math.min(W - 2, px(b.x, W));
+        const by = Math.min(H - 2, px(b.y, H));
+        const bw = Math.max(2, Math.min(W - bx, px(b.w, W)));
+        const bh = Math.max(2, Math.min(H - by, px(b.h, H)));
+        const f0 = Math.max(0, Math.round((b.a + vOff) * fps));
+        const f1 = Math.max(f0, Math.round((b.b + vOff) * fps) - 1);
+        // strong enough that no letter can be made out
+        const sigma = Math.max(10, Math.min(60, Math.round(Math.min(bw, bh) / 3)));
+        vGraph.push(`[bc${k}]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}:steps=3[bg${k}]`);
+        vGraph.push(`[bl${k}][bg${k}]overlay=${bx}:${by}:enable='between(n,${f0},${f1})'[bl${k + 1}]`);
+      });
+      vGraph.push(`[bl${blurs.length}]${n > 1 ? `split=${n}` : 'null'}${segs.map((_, i) => `[v${i}]`).join('')}`);
+    } else {
+      vGraph = [`[0:v]fps=${fps}${n > 1 ? `,split=${n}` : ''}${segs.map((_, i) => `[v${i}]`).join('')}`];
+    }
     // Cut by frame number: after fps=, frame k is the picture at k/fps. (Times
     // with a half-frame margin were rounded either way and could shift a piece
     // by one frame.)
@@ -893,6 +1011,7 @@ async function runExport(job) {
         inserts: job.inserts || [],
         audioDelay: delayMs,
         markers: job.markers || [],
+        blurs: job.blurs || [],
         finalDuration: total,
         introApplied: !!intro || !!job.introApplied,
       };
@@ -974,6 +1093,8 @@ async function galleryItemFromFolder(folder) {
       audioDelay: fromOriginals ? proj.audioDelay : 0,
       preview: fromOriginals && exists(originalsAbs.preview) ? originalsAbs.preview : null,
       markers: fromOriginals ? (proj.markers || []) : [],
+      // the exported file already has them burned in
+      blurs: fromOriginals ? (proj.blurs || []) : [],
       finalPath: fromOriginals ? path.join(folder, `${title}.mp4`) : main,
       tracks: fromOriginals
         ? ['camera', 'screen'].filter((k) => exists(originalsAbs[k])).map((k) => ({
@@ -1588,6 +1709,7 @@ function registerIpc() {
   ipcMain.handle('media:probe', (_e, file) => probe(file));
   ipcMain.handle('media:waveform', (_e, file) => cachedAudio(file, 'onda'));
   ipcMain.handle('media:timbre', (_e, file) => cachedAudio(file, 'timbre'));
+  ipcMain.handle('media:regionSpan', (_e, opts) => regionSpan(opts));
   ipcMain.handle('media:thumbs', (_e, file, duration) => thumbsFor(file, duration));
   ipcMain.handle('sync:measure', async (_e, buf) => {
     const file = path.join(os.tmpdir(), `gravador-sync-${Date.now()}.mp4`);

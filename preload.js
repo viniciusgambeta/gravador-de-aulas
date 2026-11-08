@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('api', {
     measureSync: (buf) => ipcRenderer.invoke('sync:measure', buf),
     thumbs: (file, duration) => ipcRenderer.invoke('media:thumbs', file, duration),
     timbre: (file) => ipcRenderer.invoke('media:timbre', file),
+    regionSpan: (opts) => ipcRenderer.invoke('media:regionSpan', opts),
     cachedProxy: (file) => ipcRenderer.invoke('media:cachedProxy', file),
     url: (file) => ipcRenderer.invoke('media:url', file),
     previewVideo: (file) => ipcRenderer.invoke('media:previewVideo', file),
