@@ -5,7 +5,20 @@
 // without a stall, and the audio can be delayed to fix lip sync.
 
 import { icon } from './icons.js';
-import { analyzeTimbre, findHesitations } from './hesitations.js';
+import { analyzeTimbre, findHesitations, exampleFeatures, learn } from './hesitations.js';
+
+// The user's answers about hesitations (X = not one, Del = one), kept on this
+// computer so the finder adapts to the voice of whoever records here.
+const ANSWERS_KEY = 'vicios-respostas';
+const MAX_ANSWERS = 400;
+function loadAnswers() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(ANSWERS_KEY) || 'null');
+    return saved && saved.v === 1 && Array.isArray(saved.items) ? saved.items : [];
+  } catch {
+    return [];
+  }
+}
 
 const $ = (s, root = document) => root.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -253,6 +266,7 @@ export class Cutter {
     this.renderAll();
   }
 
+
   // ---------------------------------------------------------------- audio (lip sync preview)
 
   // Keeps the sound with the picture that is actually on screen (frame
@@ -464,7 +478,14 @@ export class Cutter {
   }
 
   removeSelection() {
-    if (this.sel) this.removeOut(this.sel.a, this.sel.b);
+    if (!this.sel) return;
+    // Del on a pink one (picked with N or a click, edges unchanged): "yes, a hesitation".
+    const i = this.selectedFiller();
+    if (i >= 0) {
+      const [a, b] = this.fillers[i];
+      if (Math.abs(this.sel.a - this.outNear(a)) < 0.15 && Math.abs(this.sel.b - this.outNear(b)) < 0.15) this.answer(this.fillers[i][2], this.fillers[i][4], 1);
+    }
+    this.removeOut(this.sel.a, this.sel.b);
   }
 
   removeBefore() {
@@ -754,7 +775,9 @@ export class Cutter {
     let text;
     if (this.fillers == null) text = this.sel ? 'Pronto para procurar sons parecidos com a seleção.' : 'Dica: selecione um “ééé” para procurar os parecidos.';
     else if (this.fillerExample) text = like > 0 ? `Seu exemplo + <b>${like}</b> ${like === 1 ? 'parecido' : 'parecidos'} em rosa · ${fmtLen(total)}` : 'Nenhum parecido. Arraste para “Muitos” para ver mais.';
-    else text = n ? `<b>${n}</b> ${n === 1 ? 'som arrastado' : 'sons arrastados'} em rosa · ${fmtLen(total)}` : 'Nada encontrado. Arraste para “Muitos” para ver mais.';
+    else text = n ? `<b>${n}</b> ${n === 1 ? 'provável vício' : 'prováveis vícios'} em rosa · ${fmtLen(total)}` : 'Nada encontrado. Arraste para “Muitos” para ver mais.';
+    const learned = loadAnswers().length;
+    if (learned) text += `<small class="pop-note">Ajustado à sua voz com ${learned} ${learned === 1 ? 'resposta sua' : 'respostas suas'}.</small>`;
     $('#cut-filler-result').innerHTML = text;
     $('#cut-filler-like').disabled = !this.sel;
     $('#cut-filler-apply').disabled = !n;
@@ -785,7 +808,7 @@ export class Cutter {
       example = [a, b];
     }
     if (!this.timbre) {
-      $('#cut-filler-result').textContent = 'Analisando o timbre da voz…';
+      $('#cut-filler-result').textContent = 'Analisando a voz…';
       const project = this.p;
       const buf = await this.api.media.timbre(project.path).catch(() => null);
       if (this.p !== project) return;
@@ -793,17 +816,24 @@ export class Cutter {
       this.timbre = analyzeTimbre(this.wave, new Float32Array(buf));
     }
     this.fillerExample = example;
-    const found = findHesitations(this.timbre, { example, sensitivity: Number($('#cut-filler-sens').value) });
-    // The example itself stays exactly as it was selected.
-    if (example) found.push(example);
+    const found = findHesitations(this.timbre, { example, sensitivity: Number($('#cut-filler-sens').value), model: learn(loadAnswers()) });
+    if (example) {
+      // The example stays exactly as it was selected, and counts as an answer.
+      const f = exampleFeatures(this.timbre, example);
+      found.push([example[0], example[1], 1, f]);
+      this.answer(example[0], f, 1);
+    }
     const gaps = this.silences(0.05);
     const pad = Number($('#cut-pause-pad').value) || 0.15;
-    // Each one: [cut start, cut end, sound start, sound end].
+    // Sounds already answered "not a hesitation" (X) here stay unmarked.
+    const no = new Set(loadAnswers().filter((x) => !x.y).map((x) => x.k));
+    // Each one: [cut start, cut end, sound start, sound end, features].
     const list = [];
-    for (const [va, vb] of found.sort((x, y) => x[0] - y[0])) {
+    for (const [va, vb, , f] of found.sort((x, y) => x[0] - y[0])) {
       if (this.removed.some(([x, y]) => va < y && vb > x)) continue;
+      if (no.has(this.answerKey(va))) continue;
       const [a, b] = this.widen(va, vb, gaps, pad);
-      const it = [this.snap(a), this.snap(Math.min(b, this.duration)), va, vb];
+      const it = [this.snap(a), this.snap(Math.min(b, this.duration)), va, vb, f];
       const last = list[list.length - 1];
       if (last && it[0] <= last[1]) {
         last[1] = Math.max(last[1], it[1]);
@@ -816,12 +846,32 @@ export class Cutter {
     this.renderAll();
   }
 
+  // Remembers whether the sound at `src` was a hesitation (one answer per
+  // sound: a later one replaces it).
+  answerKey(src) {
+    return `${this.p.path}|${src.toFixed(1)}`;
+  }
+
+  answer(src, f, y, w = 1) {
+    if (!f) return;
+    const key = this.answerKey(src);
+    const items = loadAnswers().filter((x) => x.k !== key);
+    items.push({ k: key, f: f.map((v) => Math.round(v * 1000) / 1000), y, w });
+    try { localStorage.setItem(ANSWERS_KEY, JSON.stringify({ v: 1, items: items.slice(-MAX_ANSWERS) })); } catch { /* full or private */ }
+  }
+
+  // The pink one under the selection, if any.
+  selectedFiller() {
+    if (!this.sel || !this.fillers) return -1;
+    const mid = this.srcOf((this.sel.a + this.sel.b) / 2);
+    return mid == null ? -1 : this.fillers.findIndex(([a, b]) => mid >= a && mid <= b);
+  }
+
   // X on a pink one: not a hesitation; off the list, on to the next.
   dismissFiller() {
-    if (!this.sel || !this.fillers) return;
-    const mid = this.srcOf((this.sel.a + this.sel.b) / 2);
-    const i = mid == null ? -1 : this.fillers.findIndex(([a, b]) => mid >= a && mid <= b);
+    const i = this.selectedFiller();
     if (i < 0) return;
+    this.answer(this.fillers[i][2], this.fillers[i][4], 0);
     this.fillers = this.fillers.filter((_, j) => j !== i);
     if (!this.fillerPop.hidden) this.renderFillerPop();
     if (this.liveFillers().length || this.markers.length) this.gotoNext(1);
@@ -834,6 +884,8 @@ export class Cutter {
   removeFillers() {
     const list = this.liveFillers();
     if (!list.length) return;
+    // Removed without a look at each one: weaker answers than Del or X.
+    for (const it of list) this.answer(it[2], it[4], 1, 0.3);
     const total = list.reduce((s, [a, b]) => s + (b - a), 0);
     this.fillers = null;
     this.closePops();

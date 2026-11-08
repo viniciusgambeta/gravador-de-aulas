@@ -1119,3 +1119,7 @@ body.in-gallery .title-actions .divider { display: none; }
 .preset-menu .preset-mini i { position: absolute; display: block; }
 .preset-menu .preset-mini .m-screen { background: #5c6378; }
 .preset-menu .preset-mini .m-camera { background: var(--accent); }
+
+/* hesitation finder: how much it has learned */
+.pop-result .pop-note { display: block; margin-top: 6px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.pop-result .pop-note kbd { font-size: 10.5px; }
