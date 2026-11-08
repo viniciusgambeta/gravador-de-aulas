@@ -139,7 +139,8 @@ export function findHesitations(a, { example = null, sensitivity = 0.5 } = {}) {
       for (let i = e0; i < e1; i++) if (a.loud[i]) tpl.push(i);
     }
     if (!tpl.length) return [];
-    const limit = 2.6 + 2 * s;
+    // Same filler: about 1.5-3; another vowel or a word: 4 and up.
+    const limit = 2.5 + 0.8 * s + 1.3 * s * s;
     keep = keep.filter(([i0, i1]) => i1 <= e0 || i0 >= e1) // the example itself is added by the editor
       .filter((r) => likeness(a, r[2], r[3], tpl) < limit);
   }
