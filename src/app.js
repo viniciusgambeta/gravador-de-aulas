@@ -1,7 +1,7 @@
 import {
   DIMS, PRESETS, BACKGROUNDS, MAX_LAYOUTS, defaultScene, defaultLayouts, makeLayout, newId,
 } from './layouts.js';
-import { Compositor, Feed, createTicker } from './compositor.js';
+import { Compositor, Feed, createTicker, cropFor } from './compositor.js';
 import { AudioMixer } from './audio.js';
 import { Editor } from './editor.js';
 import { Cutter } from './cutter.js';
@@ -42,6 +42,9 @@ const prefs = {
   quality: 'standard',
   countdown: 3,
   mirror: false,
+  screenFlip: false,
+  turn: { camera: 0, screen: 0 }, // clockwise degrees: 0, 90, 180, 270
+  zoomScale: 1.5, // zoom marked while recording (Alt+Shift+Z): 150%
   micGain: 1,
   noise: true,
   systemAudio: false,
@@ -154,6 +157,8 @@ const canvas = $('#canvas');
 const compositor = new Compositor(canvas);
 const mixer = new AudioMixer();
 compositor.mirror = prefs.mirror;
+compositor.screenFlip = !!prefs.screenFlip;
+compositor.turn = { camera: 0, screen: 0, ...(prefs.turn || {}) };
 mixer.setMicGain(prefs.micGain);
 
 const feeds = { screen: null, camera: null };
@@ -1218,14 +1223,25 @@ function layerSourceName(name) {
 function renderLayers() {
   const sc = scene();
   const rows = [...sc.order].reverse();
+  const label = (name) => (name === 'screen' ? 'Tela' : 'Câmera');
   $('#layers').innerHTML = rows.map((name) => {
     const l = sc[name];
-    return `
-      <div class="layer-row ${editor.selected === name ? 'on' : ''} ${l.visible ? '' : 'hidden-layer'}" data-layer="${name}">
+    if (!l.visible) {
+      // Out of this layout: a dashed row with a clear way back.
+      return `
+      <div class="layer-row hidden-layer" data-layer="${name}">
         <span class="lr-icon">${icon(name === 'screen' ? 'monitor' : 'camera', 16)}</span>
-        <span class="lr-name">${name === 'screen' ? 'Tela' : 'Câmera'}</span>
+        <span class="lr-name">${label(name)}</span>
+        <span class="lr-sub">fora deste layout</span>
+        <button class="lr-act add" data-eye="${name}" title="Pôr a ${label(name).toLowerCase()} de volta neste layout">${icon('plus', 14)} Incluir</button>
+      </div>`;
+    }
+    return `
+      <div class="layer-row ${editor.selected === name ? 'on' : ''}" data-layer="${name}">
+        <span class="lr-icon">${icon(name === 'screen' ? 'monitor' : 'camera', 16)}</span>
+        <span class="lr-name">${label(name)}</span>
         <span class="lr-sub">${esc(layerSourceName(name) || '')}</span>
-        <button class="eye" data-eye="${name}" title="${l.visible ? 'Ocultar neste layout' : 'Mostrar neste layout'}">${icon(l.visible ? 'eye' : 'eyeOff', 16)}</button>
+        <button class="lr-act" data-eye="${name}" title="Tirar a ${label(name).toLowerCase()} deste layout (os outros layouts não mudam)">${icon('x', 14)}</button>
       </div>`;
   }).join('');
 }
@@ -1276,7 +1292,15 @@ function renderProps() {
     </div>
 
     <label class="prop-inline"><span>Sombra</span><input type="checkbox" class="switch" data-check="shadow" /></label>
-    ${isCam ? '<label class="prop-inline"><span>Espelhar imagem</span><input type="checkbox" class="switch" data-check="mirror" /></label>' : ''}
+
+    <div class="prop">
+      <div class="prop-label"><span>Imagem ${isCam ? 'da câmera' : 'da tela'}</span><output data-out="xform"></output></div>
+      <div class="seg full xform">
+        <button data-act="flip" title="Espelha na horizontal">${icon('flip', 15)} Espelhar</button>
+        <button data-act="turn" title="Gira 90° no sentido horário">${icon('refresh', 15)} Girar 90°</button>
+      </div>
+      <small class="prop-hint">Vale para todos os layouts.</small>
+    </div>
 
     <div class="prop-actions">
       <button class="btn sm" data-act="center">Centralizar</button>
@@ -1324,8 +1348,11 @@ function syncProps() {
   if (custom !== active) custom.value = /^#[0-9a-f]{6}$/i.test(l.borderColor) ? l.borderColor : '#ffffff';
 
   el.querySelector('[data-check="shadow"]').checked = !!l.shadow;
-  const mirror = el.querySelector('[data-check="mirror"]');
-  if (mirror) mirror.checked = prefs.mirror;
+  const flip = name === 'camera' ? prefs.mirror : prefs.screenFlip;
+  const turn = (prefs.turn || {})[name] || 0;
+  el.querySelector('[data-out="xform"]').textContent = [flip ? 'espelhada' : '', turn ? `${turn}°` : ''].filter(Boolean).join(' · ') || 'normal';
+  el.querySelector('[data-act="flip"]').classList.toggle('on', !!flip);
+  el.querySelector('[data-act="turn"]').classList.toggle('on', !!turn);
   $$('[data-seg="shape"] button', el).forEach((b) => b.classList.toggle('on', b.dataset.v === l.shape));
 }
 
@@ -1392,6 +1419,23 @@ function bindProps() {
       compositor.setScene(sc);
       commitChange(true);
       renderAll();
+    } else if (b.dataset.act === 'flip') {
+      if (name === 'camera') setMirror(!prefs.mirror);
+      else {
+        prefs.screenFlip = !prefs.screenFlip;
+        compositor.screenFlip = prefs.screenFlip;
+        persist();
+        syncProps();
+      }
+    } else if (b.dataset.act === 'turn') {
+      prefs.turn = { camera: 0, screen: 0, ...(prefs.turn || {}) };
+      prefs.turn[name] = ((prefs.turn[name] || 0) + 90) % 360;
+      compositor.turn = { ...prefs.turn };
+      // a quarter turn swaps width and height: the layouts follow
+      if (name === 'screen') applyScreenCrop();
+      persist();
+      syncProps();
+      editor.render();
     } else if (b.dataset.act === 'deselect') {
       editor.select(null);
     }
@@ -1614,6 +1658,8 @@ function renderSettings() {
   $$('#set-fps button').forEach((b) => { b.disabled = R.state !== 'idle'; });
   $('#set-mirror').checked = prefs.mirror;
   $('#set-minimize').checked = prefs.minimizeOnRecord;
+  $('#set-zoomsrc').checked = prefs.zoomSource !== false;
+  $('#set-zoomscale').value = String(prefs.zoomScale || 1.5);
   applySync();
   $('#set-editor').checked = prefs.openEditor;
   $('#set-level').checked = prefs.levelAudio;
@@ -1726,6 +1772,8 @@ function bindSettings() {
   $('#set-mirror').addEventListener('change', (e) => setMirror(e.target.checked));
   $('#set-sync-cal').addEventListener('click', openCalibration);
   $('#set-minimize').addEventListener('change', (e) => { prefs.minimizeOnRecord = e.target.checked; persist(); });
+  $('#set-zoomsrc').addEventListener('change', (e) => { prefs.zoomSource = e.target.checked; persist(); });
+  $('#set-zoomscale').addEventListener('change', (e) => { prefs.zoomScale = Number(e.target.value) || 1.5; persist(); });
   $('#sync-start').addEventListener('click', runCalibration);
   $('#set-editor').addEventListener('change', (e) => { prefs.openEditor = e.target.checked; persist(); });
   $('#set-level').addEventListener('change', (e) => { prefs.levelAudio = e.target.checked; persist(); });
@@ -1878,7 +1926,127 @@ const R = {
   pausedTotal: 0,
   stereo: false,
   orientation: 'h',
+  zooms: [], // marked with Alt+Shift+Z: { a, b, cx, cy, z } (seconds; center as fractions of the picture)
+  zoomOn: null,
+  scenes: [], // which layout was on when: { t, order, screen, camera, logo }
 };
+
+// What the editor needs of a layout to zoom only the screen part of the picture.
+function stageOf(sc) {
+  const geo = (l) => ({
+    x: Math.round(l.x), y: Math.round(l.y), w: Math.round(l.w), h: Math.round(l.h),
+    r: Math.round(l.shape === 'circle' ? Math.min(l.w, l.h) / 2 : l.radius || 0),
+    bw: l.borderWidth || 0, sh: l.shadow ? 1 : 0, v: l.visible ? 1 : 0,
+  });
+  const L = sc.screen;
+  // how the screen recording maps onto the screen layer (for zooms made from it)
+  const src = feeds.screen && feeds.screen.w ? {
+    fw: feeds.screen.w, fh: feeds.screen.h, crop: activeCrop(), turn: (prefs.turn || {}).screen || 0, flip: !!prefs.screenFlip,
+    lx: L.x, ly: L.y, lw: L.w, lh: L.h, lz: L.zoom || 1, px: L.panX || 0, py: L.panY || 0,
+  } : null;
+  return { order: [...(sc.order || ['screen', 'camera'])], screen: geo(sc.screen), camera: geo(sc.camera), logo: compositor.logoRect(), src };
+}
+
+compositor.onScene = (sc) => {
+  if ((R.state !== 'recording' && R.state !== 'paused') || !R.startedAt) return;
+  const st = { t: Math.round(elapsed() / 10) / 100, ...stageOf(sc) };
+  const last = R.scenes[R.scenes.length - 1];
+  const same = (x) => JSON.stringify({ ...x, t: 0 });
+  if (last && same(last) === same(st)) return;
+  if (last && st.t - last.t < 0.05) R.scenes.pop(); // dragged: keep the last one
+  R.scenes.push(st);
+};
+
+// The screen layer's rectangle inside the picture.
+function screenRect() {
+  const { w: W, h: H } = dims();
+  const L = scene().screen;
+  if (!L.visible) return { x: 0, y: 0, w: W, h: H };
+  const x = Math.max(0, L.x);
+  const y = Math.max(0, L.y);
+  return { x, y, w: Math.min(W, L.x + L.w) - x, h: Math.min(H, L.y + L.h) - y };
+}
+
+// From a point of the captured display (fractions) to the picture and back,
+// through the selected area, the turn/mirror and the layer's own framing.
+function screenMapping() {
+  const L = scene().screen;
+  const size = compositor.sourceSize('screen');
+  if (!L.visible || !size || !S.screen || S.screen.type !== 'screen') return null;
+  const crop = activeCrop() || { x: 0, y: 0, w: 1, h: 1 };
+  const deg = (prefs.turn || {}).screen || 0;
+  const flip = !!prefs.screenFlip;
+  const c = cropFor(L, size.w, size.h);
+  const toPic = (fx, fy) => {
+    const u = (fx - crop.x) / crop.w;
+    const v = (fy - crop.y) / crop.h;
+    let [p, q] = deg === 90 ? [1 - v, u] : deg === 180 ? [1 - u, 1 - v] : deg === 270 ? [v, 1 - u] : [u, v];
+    if (flip) p = 1 - p;
+    return { x: L.x + (p * size.w - c.sx) * (L.w / c.vw), y: L.y + (q * size.h - c.sy) * (L.h / c.vh) };
+  };
+  const toRaw = (X, Y) => {
+    let p = (c.sx + (X - L.x) * (c.vw / L.w)) / size.w;
+    const q = (c.sy + (Y - L.y) * (c.vh / L.h)) / size.h;
+    if (flip) p = 1 - p;
+    const [u, v] = deg === 90 ? [q, 1 - p] : deg === 180 ? [1 - p, 1 - q] : deg === 270 ? [1 - q, p] : [p, q];
+    return { x: crop.x + u * crop.w, y: crop.y + v * crop.h };
+  };
+  return { toPic, toRaw };
+}
+
+function zoomView(r, cx, cy, z) {
+  const w = r.w / z;
+  const h = r.h / z;
+  return {
+    x: Math.min(Math.max(cx - w / 2, r.x), r.x + r.w - w),
+    y: Math.min(Math.max(cy - h / 2, r.y), r.y + r.h - h),
+    w,
+    h,
+  };
+}
+
+// Alt+Shift+Z: zoom in where the mouse is (that spot stays the center, the
+// mouse is not followed); again to come back. The editor applies it.
+async function toggleZoom() {
+  if (R.state !== 'recording' && R.state !== 'paused') return;
+  const t = Math.round(elapsed() / 10) / 100;
+  if (R.zoomOn) {
+    const z = R.zoomOn;
+    R.zoomOn = null;
+    api.zoom.frame(null);
+    if (t - z.a >= 0.6) R.zooms.push({ a: z.a, b: t, cx: z.cx, cy: z.cy, z: z.z });
+    sendBarStatus();
+    return;
+  }
+  const { w: W, h: H } = dims();
+  const rect = screenRect();
+  const zs = prefs.zoomScale || 1.5;
+  let cx = rect.x + rect.w / 2;
+  let cy = rect.y + rect.h / 2;
+  let frame = null;
+  const map = screenMapping();
+  if (map) {
+    try {
+      const { cursor, bounds } = await api.zoom.cursor(S.screen.displayId);
+      const pt = map.toPic((cursor.x - bounds.x) / bounds.width, (cursor.y - bounds.y) / bounds.height);
+      cx = Math.min(Math.max(pt.x, rect.x), rect.x + rect.w);
+      cy = Math.min(Math.max(pt.y, rect.y), rect.y + rect.h);
+      const v = zoomView(rect, cx, cy, zs);
+      const p0 = map.toRaw(v.x, v.y);
+      const p1 = map.toRaw(v.x + v.w, v.y + v.h);
+      frame = {
+        x: bounds.x + Math.min(p0.x, p1.x) * bounds.width,
+        y: bounds.y + Math.min(p0.y, p1.y) * bounds.height,
+        width: Math.abs(p1.x - p0.x) * bounds.width,
+        height: Math.abs(p1.y - p0.y) * bounds.height,
+      };
+    } catch { /* the center of the screen, then */ }
+  }
+  if (R.state !== 'recording' && R.state !== 'paused') return; // stopped meanwhile
+  R.zoomOn = { a: t, cx: Math.round((cx / W) * 10000) / 10000, cy: Math.round((cy / H) * 10000) / 10000, z: zs };
+  api.zoom.frame(frame);
+  sendBarStatus();
+}
 
 function pickMime(fps) {
   const level = fps > 30 ? '64002a' : '640028';
@@ -1931,7 +2099,9 @@ function makeRecorder(key, stream, mime) {
   const mult = prefs.fps > 30 ? 1.5 : 1;
   const recorder = new MediaRecorder(stream, key === 'preview'
     ? { mimeType: mime, videoBitsPerSecond: 800000, videoKeyFrameIntervalDuration: 500 }
-    : {
+    : key === 'zoomsrc'
+      ? { mimeType: mime, videoBitsPerSecond: Math.round(RAW_BPS.screen * mult), videoKeyFrameIntervalDuration: 1000 }
+      : {
       mimeType: mime,
       videoBitsPerSecond: Math.round(RAW_BPS[key] * mult),
       audioBitsPerSecond: 192000,
@@ -1984,9 +2154,13 @@ async function startRecording() {
     ? ['camera', 'screen'].filter((k) => feeds[k] && feeds[k].track.readyState === 'live')
     : [];
   const ext = mime.startsWith('video/mp4') ? '.mp4' : mime.includes('matroska') ? '.mkv' : '.webm';
+  // The screen alone (no sound), so a zoom made in the editor brings the screen
+  // closer at its real sharpness and leaves the camera as it is.
+  const zoomSrc = !tracks.includes('screen') && prefs.zoomSource !== false && feeds.screen && feeds.screen.track.readyState === 'live'
+    ? ['zoomsrc'] : [];
   try {
     const preview = 'MediaStreamTrackGenerator' in window ? ['preview'] : [];
-    R.file = await api.rec.prepare({ outDir: prefs.outDir, ext, tracks: [...tracks, ...preview] });
+    R.file = await api.rec.prepare({ outDir: prefs.outDir, ext, tracks: [...tracks, ...zoomSrc, ...preview] });
   } catch (err) {
     R.state = 'idle';
     setRecUI();
@@ -1995,7 +2169,7 @@ async function startRecording() {
   }
 
   if (R.file.freeGB != null) {
-    const mbps = 10 + (tracks.includes('camera') ? 8 : 0) + (tracks.includes('screen') ? 12 : 0);
+    const mbps = 10 + (tracks.includes('camera') ? 8 : 0) + (tracks.includes('screen') || zoomSrc.length ? 12 : 0);
     const hours = R.file.freeGB / (mbps * 0.45);
     if (hours < 2) toast(`Atenção: ${R.file.freeGB.toFixed(1).replace('.', ',')} GB livres, dá para cerca de ${hours < 1 ? `${Math.round(hours * 60)} min` : `${hours.toFixed(1).replace('.', ',')} h`} de gravação.`, 'error', 9000);
   }
@@ -2024,6 +2198,13 @@ async function startRecording() {
     R.clones.push(clone);
     R.recorders[key] = makeRecorder(key, new MediaStream([clone, mixer.track]), mime);
   }
+  if (zoomSrc.length) {
+    try {
+      const clone = feeds.screen.track.clone();
+      R.clones.push(clone);
+      R.recorders.zoomsrc = makeRecorder('zoomsrc', new MediaStream([clone]), mime.replace(/,\s*(mp4a[^,;]*|opus)/i, ''));
+    } catch { /* zooms will take the whole picture */ }
+  }
 
   R.state = 'countdown';
   setRecUI();
@@ -2036,6 +2217,9 @@ function beginRecording() {
   R.startedAt = performance.now();
   R.pausedTotal = 0;
   R.pausedAt = 0;
+  R.zooms = [];
+  R.zoomOn = null;
+  R.scenes = [{ t: 0, ...stageOf(scene()) }];
   R.state = 'recording';
   setRecUI();
   api.ui.recordingStarted({ layouts: barLayouts(), active: activeIndex(), orientation: S.orientation });
@@ -2059,6 +2243,7 @@ function releaseRecorders() {
 
 async function cancelCountdown() {
   if (R.state !== 'countdown') return;
+  api.zoom.frame(null);
   releaseRecorders();
   R.state = 'idle';
   setRecUI();
@@ -2089,6 +2274,13 @@ async function stopRecording({ discard = false } = {}) {
   if (R.state !== 'recording' && R.state !== 'paused') return;
   const recs = Object.values(R.recorders);
   const duration = elapsed();
+  if (R.zoomOn) {
+    // still zoomed in at the end: it lasts until then
+    const t = Math.round(duration / 10) / 100;
+    if (t - R.zoomOn.a >= 0.6) R.zooms.push({ ...R.zoomOn, b: t });
+    R.zoomOn = null;
+  }
+  api.zoom.frame(null);
   R.state = 'finishing';
   setRecUI();
   if (!discard) showBusy(true, 'Preparando o editor…');
@@ -2111,7 +2303,7 @@ async function stopRecording({ discard = false } = {}) {
       const d = DIMS[R.orientation];
       const res = await api.rec.finish({
         mime: R.mime,
-        meta: { orientation: R.orientation, width: d.w, height: d.h, fps: prefs.fps, stereo: R.stereo, screenCrop: activeCrop(), syncMs: R.syncMs, markers: R.markers },
+        meta: { orientation: R.orientation, width: d.w, height: d.h, fps: prefs.fps, stereo: R.stereo, screenCrop: activeCrop(), syncMs: R.syncMs, markers: R.markers, zooms: R.zooms, scenes: R.scenes },
       });
       if (res.warning) toast(res.warning, 'error', 9000);
       project = {
@@ -2125,6 +2317,9 @@ async function stopRecording({ discard = false } = {}) {
         removed: [],
         audioDelay: 0, // already in sync: the voice was delayed while recording
         markers: R.markers || [],
+        zooms: R.zooms || [],
+        scenes: R.scenes || null,
+        zoomSource: res.zoomSource || null,
         introApplied: false,
       };
       gallery.markStale();
@@ -2175,6 +2370,7 @@ function sendBarStatus() {
     micOn: !!streams.mic,
     micWarn: !!R.micWarn,
     marks: (R.markers || []).length,
+    zoom: !!R.zoomOn,
   });
 }
 
@@ -2204,7 +2400,7 @@ function sendExportToBackground() {
   if (cutter.isOpen && cutter.p === EXP.project) cutter.close();
 }
 
-async function exportProject(project, { seq, removed, inserts, audioDelay, intro, transition, title, markers, blurs }) {
+async function exportProject(project, { seq, removed, inserts, audioDelay, intro, transition, title, markers, blurs, zooms }) {
   if (EXP.running) {
     toast('Já tem um vídeo sendo exportado. Este pode ser exportado assim que ele terminar.', 'info', 6000);
     return false;
@@ -2233,6 +2429,8 @@ async function exportProject(project, { seq, removed, inserts, audioDelay, intro
       inserts: inserts || [],
       markers: markers || project.markers || [],
       blurs: blurs || [],
+      zooms: zooms || [],
+      zoomSource: project.zoomSource || null,
       audioDelay: Number.isFinite(audioDelay) ? audioDelay : prefs.audioDelay,
       intro,
       transition: transition || null,
@@ -2395,6 +2593,9 @@ function editItem(item) {
     preview: e.preview || null,
     markers: e.markers || [],
     blurs: e.blurs || [],
+    zooms: e.zooms || [],
+    scenes: e.scenes || null,
+    zoomSource: e.zoomSource || null,
     tracks: e.tracks,
     stereo: item.stereo,
     hasAudio: item.hasAudio,
@@ -2563,9 +2764,19 @@ function bindStudio() {
     const eye = e.target.closest('[data-eye]');
     if (eye) {
       const name = eye.dataset.eye;
+      const other = name === 'screen' ? 'camera' : 'screen';
       editLayer(name, { visible: !scene()[name].visible });
       if (!scene()[name].visible && editor.selected === name) editor.select(null);
       renderLayers();
+      // Left alone and small? One click makes it fill the frame.
+      const o = scene()[other];
+      const { w: W, h: H } = dims();
+      if (!scene()[name].visible && o.visible && o.w * o.h < W * H * 0.6) {
+        toast(`${name === 'screen' ? 'Tela' : 'Câmera'} fora deste layout.`, 'info', 6000, {
+          label: `${other === 'screen' ? 'Tela' : 'Câmera'} em tela cheia`,
+          onClick: () => editLayer(other, { x: 0, y: 0, w: W, h: H, shape: 'rect', radius: 0, borderWidth: 0, shadow: false }),
+        });
+      }
       return;
     }
     const row = e.target.closest('[data-layer]');
@@ -2676,6 +2887,8 @@ function bindRecordingEvents() {
       togglePause();
     } else if (name === 'mark') {
       markMistake();
+    } else if (name === 'zoom') {
+      toggleZoom();
     } else if (name.startsWith('layout:')) {
       const l = layouts()[Number(name.split(':')[1])];
       if (l) setActiveLayout(l.id);
@@ -2687,6 +2900,7 @@ function bindRecordingEvents() {
     else if (a.type === 'stop') stopRecording();
     else if (a.type === 'discard') stopRecording({ discard: true });
     else if (a.type === 'mark') markMistake();
+    else if (a.type === 'zoom' && R.zoomOn) toggleZoom();
     else if (a.type === 'layout') {
       const l = layouts()[a.index];
       if (l) setActiveLayout(l.id);
@@ -2739,5 +2953,5 @@ applyLogo();
 renderAreaRow();
 
 window.__app = {
-  S, R, prefs, compositor, mixer, feeds, cutter, gallery, startRecording, stopRecording, togglePause, setActiveLayout, setOrientation, setView, exportProject,
+  S, R, prefs, compositor, screenMapping, stageOf, zoomView, mixer, feeds, cutter, gallery, startRecording, stopRecording, togglePause, setActiveLayout, setOrientation, setView, exportProject,
 };

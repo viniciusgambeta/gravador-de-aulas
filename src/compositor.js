@@ -114,7 +114,11 @@ export class Compositor {
     this.logo = null; // { img, pos, size, opacity }
     this.display = { screen: null, camera: null };
     this.order = ['screen', 'camera'];
-    this.mirror = false;
+    this.mirror = false; // camera, mirrored
+    this.screenFlip = false;
+    this.turn = { screen: 0, camera: 0 }; // clockwise degrees
+    this.turned = { screen: null, camera: null }; // canvas holding a turned source
+    this.onScene = null; // called on every layout change (the recording logs them)
     this.anim = null;
     this.bg = ['#000000', '#000000'];
     this.bgFill = '#000000';
@@ -143,29 +147,65 @@ export class Compositor {
     this.crops[name] = crop && crop.w > 0 && crop.h > 0 ? crop : null;
   }
 
-  // Size of the part of a source that is used (the selected screen area).
+  // Size of the part of a source that is used (the selected screen area),
+  // as it is drawn (a quarter turn swaps width and height).
   sourceSize(name) {
     const f = this.feeds[name];
     if (!f || !f.w) return null;
     const c = this.crops[name];
-    return c ? { w: f.w * c.w, h: f.h * c.h } : { w: f.w, h: f.h };
+    const w = c ? f.w * c.w : f.w;
+    const h = c ? f.h * c.h : f.h;
+    return (this.turn[name] || 0) % 180 ? { w: h, h: w } : { w, h };
+  }
+
+  // A turned source is drawn into its own canvas first (the selected area,
+  // turned), which then goes through the usual layer drawing.
+  turnedFeed(name, feed) {
+    const img = feed.image;
+    if (!img || !feed.w) return null;
+    const c = this.crops[name];
+    const ox = c ? feed.w * c.x : 0;
+    const oy = c ? feed.h * c.y : 0;
+    const sw = c ? feed.w * c.w : feed.w;
+    const sh = c ? feed.h * c.h : feed.h;
+    const deg = this.turn[name] || 0;
+    const tw = Math.max(1, Math.round(deg % 180 ? sh : sw));
+    const th = Math.max(1, Math.round(deg % 180 ? sw : sh));
+    let cv = this.turned[name];
+    if (!cv || cv.width !== tw || cv.height !== th) {
+      cv = new OffscreenCanvas(tw, th);
+      this.turned[name] = cv;
+    }
+    const g = cv.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.translate(tw / 2, th / 2);
+    g.rotate((deg * Math.PI) / 180);
+    g.drawImage(img, ox, oy, sw, sh, -sw / 2, -sh / 2, sw, sh);
+    return { image: cv, w: tw, h: th };
   }
 
   setLogo(logo) {
     this.logo = logo && logo.img ? logo : null;
   }
 
-  drawLogo() {
+  logoRect() {
     const l = this.logo;
     const img = l && l.img;
-    if (!img || !img.complete || !img.naturalWidth) return;
-    const { ctx } = this;
+    if (!img || !img.complete || !img.naturalWidth) return null;
     const w = Math.round(this.W * (l.size || 12) / 100);
     const h = Math.round(w * img.naturalHeight / img.naturalWidth);
     const m = Math.round(Math.min(this.W, this.H) * 0.035);
     const pos = l.pos || 'tr';
-    const x = pos.includes('l') ? m : this.W - w - m;
-    const y = pos.includes('t') ? m : this.H - h - m;
+    return { x: pos.includes('l') ? m : this.W - w - m, y: pos.includes('t') ? m : this.H - h - m, w, h };
+  }
+
+  drawLogo() {
+    const r = this.logoRect();
+    if (!r) return;
+    const l = this.logo;
+    const img = l.img;
+    const { ctx } = this;
+    const { x, y, w, h } = r;
     ctx.save();
     ctx.globalAlpha = l.opacity ?? 0.9;
     ctx.drawImage(img, x, y, w, h);
@@ -185,6 +225,7 @@ export class Compositor {
   }
 
   setScene(scene, { animate = false, duration = 520 } = {}) {
+    this.onScene?.(scene);
     this.order = scene.order || ['screen', 'camera'];
     const target = { screen: toDisplay(scene.screen), camera: toDisplay(scene.camera) };
     if (!animate || !this.display.screen) {
@@ -233,8 +274,14 @@ export class Compositor {
     for (const name of this.order) {
       const d = this.display[name];
       const feed = this.feeds[name];
-      if (!d || !feed) continue;
-      this.drawLayer(d, feed, name === 'camera' && this.mirror, this.crops[name], this.filters[name]);
+      if (!d || !feed || d.op <= 0.004) continue;
+      const flip = name === 'camera' ? this.mirror : this.screenFlip;
+      if (this.turn[name]) {
+        const t = this.turnedFeed(name, feed);
+        if (t) this.drawLayer(d, t, flip, null, this.filters[name]);
+      } else {
+        this.drawLayer(d, feed, flip, this.crops[name], this.filters[name]);
+      }
     }
     this.drawLogo();
     ctx.restore();

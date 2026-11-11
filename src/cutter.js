@@ -24,8 +24,12 @@ const $ = (s, root = document) => root.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const RULER = 24;
 const STRIP = 30; // filmstrip under the ruler (once thumbnails exist)
-const LANE = 14; // blurred areas, under the filmstrip (when there are any)
+const LANE = 14; // effect lanes (zoom, blur), under the filmstrip (when there are any)
 const BLUE = '#3ec7ff';
+const GREEN = '#3ee08f';
+const ZOOM_MIN = 1.1;
+const ZOOM_MAX = 4;
+const smooth = (p) => p * p * (3 - 2 * p);
 const MAX_PPS = 400;
 const BIN = 0.02; // waveform resolution (s)
 const SPEEDS = [1, 1.5, 2, 3, 4];
@@ -67,6 +71,13 @@ export class Cutter {
     this.blurLayer = $('#cut-blurs');
     this.blurFlag = $('#cut-blur-flag');
     this.blurs = [];
+    this.zoomLayer = $('#cut-zooms');
+    this.zoomCanvas = $('#cut-zoom-canvas');
+    this.zoomFlag = $('#cut-zoom-flag');
+    this.zoomVideo = $('#cut-zoomsrc'); // the screen recording, for zooms
+    this.zoomVideo.muted = true;
+    this.zooms = [];
+    this.scenes = null;
     this.sheetImgs = [];
     this.p = null;
     this.pps = 10;
@@ -119,6 +130,21 @@ export class Cutter {
     this.blurSel = null;
     this.blurDrag = null;
     this.endBlurDraw();
+    // the picture's size, and which layout was on when (to zoom only the screen)
+    this.W = project.width || 1920;
+    this.H = project.height || 1080;
+    this.scenes = Array.isArray(project.scenes) && project.scenes.length ? [...project.scenes].sort((x, y) => x.t - y.t) : null;
+    this.zooms = (project.zooms || []).map((z, i) => ({
+      id: z.id || `z${i}${Date.now().toString(36)}`, a: z.a, b: z.b, cx: z.cx, cy: z.cy, z: z.z || 1.5,
+    }));
+    this.zoomSel = null;
+    this.zoomDrag = null;
+    this.endZoomDraw();
+    this.clearZoomCanvas();
+    this.zoomSource = project.zoomSource || null;
+    this.zoomVideo.pause();
+    if (this.zoomSource) this.api.media.url(this.zoomSource).then((u) => { if (this.p === project) this.zoomVideo.src = u; }).catch(() => {});
+    else this.zoomVideo.removeAttribute('src');
     this.fillers = null;
     this.timbre = null;
     this.levelsCache = null;
@@ -206,6 +232,11 @@ export class Cutter {
 
   close() {
     this.endBlurDraw();
+    this.endZoomDraw();
+    this.clearZoomCanvas();
+    this.zoomVideo.pause();
+    this.zoomVideo.removeAttribute('src');
+    this.zoomVideo.load();
     this.pause();
     for (const v of [...this.players, this.clip, this.audio]) {
       v.removeAttribute('src');
@@ -221,7 +252,7 @@ export class Cutter {
   // export replaces the final file or moves the originals to the Recycle Bin.
   releaseMedia() {
     this.pause();
-    for (const v of [...this.players, this.clip, this.audio]) {
+    for (const v of [...this.players, this.clip, this.audio, this.zoomVideo]) {
       v.removeAttribute('src');
       v.load();
     }
@@ -230,6 +261,7 @@ export class Cutter {
   restoreMedia() {
     if (!this.p) return;
     this.audio.src = this.p.url;
+    if (this.zoomSource) this.api.media.url(this.zoomSource).then((u) => { this.zoomVideo.src = u; }).catch(() => {});
     for (const v of this.players) v.src = this.videoUrl || this.p.url;
     if (this.trans) this.clip.src = this.trans.url;
     this.players[0].addEventListener('loadedmetadata', () => this.seek(this.t), { once: true });
@@ -432,7 +464,7 @@ export class Cutter {
   // ---------------------------------------------------------------- edits (with undo)
 
   snapshot() {
-    return JSON.stringify({ removed: this.removed, inserts: this.inserts, blurs: this.blurs });
+    return JSON.stringify({ removed: this.removed, inserts: this.inserts, blurs: this.blurs, zooms: this.zooms });
   }
 
   pushHistory(snap) {
@@ -447,6 +479,8 @@ export class Cutter {
     this.inserts = s.inserts;
     this.blurs = s.blurs || [];
     if (!this.blurs.some((b) => b.id === this.blurSel)) this.blurSel = null;
+    this.zooms = s.zooms || [];
+    if (!this.zooms.some((z) => z.id === this.zoomSel)) this.zoomSel = null;
     this.sel = null;
     this.focus = -1;
     this.afterEdit(this.t);
@@ -552,7 +586,7 @@ export class Cutter {
     this.saveTimer = setTimeout(() => {
       if (this.p !== project) return;
       this.api.saveProject(project.folder, {
-        removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, blurs: this.blurs, title: this.title(),
+        removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, blurs: this.blurs, zooms: this.zooms, title: this.title(),
       }).catch(() => {});
     }, 1200);
   }
@@ -990,6 +1024,7 @@ export class Cutter {
       }
     }
     this.renderTime();
+    this.renderZoom();
     this.requestDraw(false);
   }
 
@@ -1018,6 +1053,7 @@ export class Cutter {
     clearInterval(this.timer);
     this.timer = setInterval(() => this.tick(), 40);
     this.renderPlay();
+    this.renderZoomBox(); // the zoom shows as it will look, not its box
   }
 
   pause() {
@@ -1029,6 +1065,8 @@ export class Cutter {
     this.clip.volume = 1;
     this.renderPlay();
     this.renderTime();
+    this.renderZoom();
+    this.renderZoomBox();
     if (this.pendingPreview) this.usePreview();
   }
 
@@ -1089,6 +1127,7 @@ export class Cutter {
     const onFrame = (_now, meta) => {
       if (!this.playing || v !== this.active) { this.watching = null; return; }
       this.lastFrame = { v, media: meta.mediaTime, at: meta.expectedDisplayTime };
+      if (this.zooms.length) this.renderZoom();
       const it = this.seq[this.item];
       if (it && it.t === 's' && meta.mediaTime - this.vOff >= it.b - 1.5 / this.fps) {
         this.watching = null;
@@ -1314,7 +1353,9 @@ export class Cutter {
       else if (act === 'transition' && seam) this.toggleTransition(seam);
       else if (act === 'blur-del') this.deleteBlur(this.blurSel);
       else if (act === 'blur-auto') this.autoBlurSpan(this.blurSel, this.srcOf(this.t));
-      else if (act === 'blur-off') { this.blurSel = null; this.renderAll(); }
+      else if (act === 'blur-off' || act === 'fx-off') { this.setFxSel(null, null); this.renderAll(); }
+      else if (act === 'zoom-del') this.deleteZoom(this.zoomSel);
+      else if (act === 'zoom-in' || act === 'zoom-out') this.scaleZoom(this.zoomSel, act === 'zoom-in' ? 0.25 : -0.25);
     });
 
     $('#cut-play').addEventListener('click', () => this.togglePlay());
@@ -1358,6 +1399,15 @@ export class Cutter {
     $('#cut-blur').addEventListener('click', () => {
       if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); } else this.startBlurDraw();
     });
+    $('#cut-zoomfx').addEventListener('click', () => {
+      if (this.zoomDrawing) { this.endZoomDraw(); this.renderZoomBox(); } else this.startZoomDraw();
+    });
+    this.zoomLayer.addEventListener('pointerdown', (e) => this.zoomDown(e));
+    this.zoomLayer.addEventListener('pointermove', (e) => this.zoomMove(e));
+    this.zoomLayer.addEventListener('pointerup', (e) => this.zoomUp(e));
+    this.zoomLayer.addEventListener('pointercancel', (e) => this.zoomUp(e));
+    for (const v of this.players) v.addEventListener('seeked', () => this.renderZoom());
+    this.zoomVideo.addEventListener('seeked', () => { if (!this.playing) this.renderZoom(); });
     this.blurLayer.addEventListener('pointerdown', (e) => this.blurDown(e));
     this.blurLayer.addEventListener('pointermove', (e) => this.blurMove(e));
     this.blurLayer.addEventListener('pointerup', (e) => this.blurUp(e));
@@ -1393,20 +1443,20 @@ export class Cutter {
     if (y > this.viewH) return; // native scrollbar
     this.closePops();
     const t = this.tOf(x);
-    const laneY = this.laneY();
-    if (this.blurs.length && y >= laneY && y < laneY + LANE) {
-      const hit = this.blurHit(x);
+    const lane = this.laneAt(y);
+    if (lane) {
+      const hit = this.fxHit(lane.kind, x);
       if (hit && hit.edge) {
-        this.blurSel = hit.b.id;
+        this.setFxSel(lane.kind, hit.e.id);
         this.sel = null;
         this.focus = -1;
         if (this.playing) this.pause();
-        this.drag = { mode: 'blurEdge', id: hit.b.id, edge: hit.edge, before: this.snapshot(), moved: false };
+        this.drag = { mode: 'fxEdge', kind: lane.kind, id: hit.e.id, edge: hit.edge, before: this.snapshot(), moved: false };
         this.renderAll();
       } else {
-        this.drag = { mode: 'blurPick' };
-        if (hit) this.selectBlur(hit.b.id);
-        else { this.blurSel = null; this.renderAll(); }
+        this.drag = { mode: 'fxPick' };
+        if (hit) this.selectFx(lane.kind, hit.e.id);
+        else { this.setFxSel(null, null); this.renderAll(); }
       }
     } else if (y < RULER) {
       this.drag = { mode: 'scrub' };
@@ -1429,8 +1479,8 @@ export class Cutter {
     this.showThumb(x, t);
     const d = this.drag;
     if (!d) {
-      const laneY = this.laneY();
-      const lane = this.blurs.length && y >= laneY && y < laneY + LANE ? this.blurHit(x) : null;
+      const ln = this.laneAt(y);
+      const lane = ln ? this.fxHit(ln.kind, x) : null;
       const nearEdge = this.sel && y >= RULER && (Math.abs(x - this.xOf(this.sel.a)) < 7 || Math.abs(x - this.xOf(this.sel.b)) < 7);
       const nearSeam = y >= RULER && this.seamAt(x) >= 0;
       this.scroller.style.cursor = lane ? (lane.edge ? 'ew-resize' : 'pointer') : y < RULER ? 'pointer' : nearEdge ? 'ew-resize' : nearSeam ? 'pointer' : 'text';
@@ -1439,13 +1489,14 @@ export class Cutter {
     }
     if (d.mode === 'scrub') {
       this.seek(t);
-    } else if (d.mode === 'blurEdge') {
-      const b = this.blurs.find((z) => z.id === d.id);
+    } else if (d.mode === 'fxEdge') {
+      const b = this.fxList(d.kind).find((z) => z.id === d.id);
       const src = this.srcOf(this.snapOut(t));
       if (!b || src == null) return;
       d.moved = true;
-      if (d.edge === 'a') b.a = Math.min(src, b.b - 0.1);
-      else b.b = Math.max(src, b.a + 0.1);
+      const min = d.kind === 'zoom' ? 0.6 : 0.1;
+      if (d.edge === 'a') b.a = Math.min(src, b.b - min);
+      else b.b = Math.max(src, b.a + min);
       this.seek(t); // shows the picture at that end
       this.renderBubble();
       this.requestDraw();
@@ -1475,7 +1526,7 @@ export class Cutter {
     if (!d) return;
     this.drag = null;
     try { this.scroller.releasePointerCapture(e.pointerId); } catch { /* released */ }
-    if (d.mode === 'blurEdge' || d.mode === 'blurPick') {
+    if (d.mode === 'fxEdge' || d.mode === 'fxPick') {
       if (d.moved) {
         this.pushHistory(d.before);
         this.saveSoon();
@@ -1484,7 +1535,7 @@ export class Cutter {
       return;
     }
     if (d.mode === 'select' && !d.moved) {
-      this.blurSel = null;
+      this.setFxSel(null, null);
       const { x } = this.local(e);
       this.sel = null;
       this.focus = this.seamAt(x);
@@ -1522,6 +1573,7 @@ export class Cutter {
     else if (k === 'Delete' || k === 'Backspace') {
       if (this.sel) this.removeSelection();
       else if (this.blurSel) this.deleteBlur(this.blurSel);
+      else if (this.zoomSel) this.deleteZoom(this.zoomSel);
       else if (this.focus >= 0) this.restoreSeam(this.seams[this.focus]);
     } else if (e.ctrlKey && lower === 'z' && !e.shiftKey) this.undo();
     else if (e.ctrlKey && (lower === 'y' || (lower === 'z' && e.shiftKey))) this.redo();
@@ -1531,7 +1583,9 @@ export class Cutter {
     else if (!e.ctrlKey && lower === 'm') this.addMarker();
     else if (!e.ctrlKey && lower === 'n') this.gotoNext(e.shiftKey ? -1 : 1);
     else if (!e.ctrlKey && lower === 'x') this.dismissFiller();
-    else if (!e.ctrlKey && lower === 'b') {
+    else if (!e.ctrlKey && e.shiftKey && lower === 'z') {
+      if (this.zoomDrawing) { this.endZoomDraw(); this.renderZoomBox(); } else this.startZoomDraw();
+    } else if (!e.ctrlKey && lower === 'b') {
       if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); } else this.startBlurDraw();
     }
     else if (!e.ctrlKey && (k === '+' || k === '=')) this.zoomAt(1.6, this.xOf(this.t));
@@ -1543,7 +1597,8 @@ export class Cutter {
     else if (!e.ctrlKey && lower === 'o') this.markSel('b');
     else if (k === 'Escape') {
       if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); }
-      else if (this.blurSel) { this.blurSel = null; this.renderAll(); }
+      else if (this.zoomDrawing) { this.endZoomDraw(); this.renderZoomBox(); }
+      else if (this.blurSel || this.zoomSel) { this.setFxSel(null, null); this.renderAll(); }
       else if (!this.pop.hidden || !this.syncPop.hidden || !this.fillerPop.hidden) this.closePops();
       else { this.sel = null; this.focus = -1; this.renderAll(); }
     } else handled = false;
@@ -1620,6 +1675,8 @@ export class Cutter {
 
   async exportNow() {
     this.endBlurDraw();
+    this.endZoomDraw();
+    const zooms = await this.exportZooms().catch(() => []);
     if (this.blurs.length && (this.p.tracks || []).some((t) => t.key === 'screen')) {
       this.toast('Atenção: o desfoque vale para o vídeo final. O arquivo separado da tela sai sem desfoque.', 'info', 9000);
     }
@@ -1631,6 +1688,7 @@ export class Cutter {
       audioDelay: this.audioDelay,
       markers: this.markers,
       blurs: this.blurs.map(({ id, a, b, x, y, w, h }) => ({ id, a, b, x, y, w, h })),
+      zooms,
       title: this.title(),
       intro: this.useIntro ? this.intro : null,
       transition: this.seq.some((it) => it.t === 'x') ? this.trans : null,
@@ -1641,7 +1699,7 @@ export class Cutter {
   async leave() {
     // Recordings keep their edits as a draft: nothing to lose, no question asked.
     if (this.p.folder) {
-      await this.api.saveProject(this.p.folder, { removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, blurs: this.blurs, title: this.title() }).catch(() => {});
+      await this.api.saveProject(this.p.folder, { removed: this.removed, inserts: this.inserts, audioDelay: this.audioDelay, markers: this.markers, blurs: this.blurs, zooms: this.zooms, title: this.title() }).catch(() => {});
       this.close();
       this.onClose('draft');
       return;
@@ -1712,34 +1770,70 @@ export class Cutter {
     return out;
   }
 
-  laneY() {
-    return RULER + 2 + (this.thumbs && this.thumbs.sheets.length ? STRIP : 0);
+  // Effect lanes under the filmstrip: zoom (green) and blur (blue), each
+  // there only when it has something.
+  lanes() {
+    let y = RULER + 2 + (this.thumbs && this.thumbs.sheets.length ? STRIP : 0);
+    const out = [];
+    if (this.zooms.length) { out.push({ kind: 'zoom', y }); y += LANE; }
+    if (this.blurs.length) { out.push({ kind: 'blur', y }); y += LANE; }
+    return out;
   }
 
-  // The blur under x on the lane, and whether an end of it is grabbed.
-  blurHit(x) {
+  laneAt(y) {
+    return this.lanes().find((l) => y >= l.y && y < l.y + LANE) || null;
+  }
+
+  fxList(kind) {
+    return kind === 'zoom' ? this.zooms : this.blurs;
+  }
+
+  fxSelected(kind) {
+    return kind === 'zoom' ? this.zoomSel : this.blurSel;
+  }
+
+  setFxSel(kind, id) {
+    this.blurSel = kind === 'blur' ? id : null;
+    this.zoomSel = kind === 'zoom' ? id : null;
+  }
+
+  // What a lane bar covers: a zoom ends early if the layout changes.
+  fxSpan(kind, e) {
+    return kind === 'zoom' ? { a: e.a, b: this.zoomEnd(e) } : e;
+  }
+
+  // The effect under x on a lane, and whether an end of it is grabbed.
+  fxHit(kind, x) {
     const t = this.tOf(x);
-    for (const b of [...this.blurs].reverse()) {
-      const spans = this.blurOut(b);
+    for (const e of [...this.fxList(kind)].reverse()) {
+      const spans = this.blurOut(this.fxSpan(kind, e));
       if (!spans.length) continue;
-      if (Math.abs(x - this.xOf(spans[0][0])) < 6) return { b, edge: 'a' };
-      if (Math.abs(x - this.xOf(spans[spans.length - 1][1])) < 6) return { b, edge: 'b' };
-      if (spans.some(([o0, o1]) => t >= o0 && t <= o1)) return { b, edge: null };
+      if (Math.abs(x - this.xOf(spans[0][0])) < 6) return { e, edge: 'a' };
+      if (Math.abs(x - this.xOf(spans[spans.length - 1][1])) < 6) return { e, edge: 'b' };
+      if (spans.some(([o0, o1]) => t >= o0 && t <= o1)) return { e, edge: null };
     }
     return null;
   }
 
-  selectBlur(id, show = true) {
-    this.blurSel = id;
+  selectFx(kind, id, show = true) {
+    this.setFxSel(kind, id);
     this.sel = null;
     this.focus = -1;
-    const b = this.blurs.find((x) => x.id === id);
+    const e = this.fxList(kind).find((x) => x.id === id);
     const src = this.srcOf(this.t);
-    if (b && show && (src == null || src < b.a || src > b.b)) {
-      const spans = this.blurOut(b);
-      if (spans.length) this.seek(spans[0][0] + 1 / this.fps);
+    if (e && show) {
+      const span = this.fxSpan(kind, e);
+      if (src == null || src < span.a || src > span.b) {
+        const spans = this.blurOut(span);
+        // a zoom is shown where it is fully in, past its ramp
+        if (spans.length) this.seek(spans[0][0] + (kind === 'zoom' ? Math.min(0.6, (spans[0][1] - spans[0][0]) / 2) : 1 / this.fps));
+      }
     }
     this.renderAll();
+  }
+
+  selectBlur(id, show = true) {
+    this.selectFx('blur', id, show);
   }
 
   deleteBlur(id) {
@@ -1907,6 +2001,531 @@ export class Cutter {
       + (d && d.mode === 'draw' ? `<div class="blur-box drawing" style="${pos(d.rect)};--r:${Math.round(clamp(d.rect.h * H * 0.35, 6, 24))}px"></div>` : '');
   }
 
+  // ---------------------------------------------------------------- zoom (screen part only)
+  // A zoom brings a spot of the screen closer for a stretch of time, easing in
+  // and out. It is applied to the screen layer only: the layout that was on
+  // (logged while recording) says where the screen is and where the camera
+  // sits on top of it, so the camera stays as it is. Without that log (an
+  // older recording or a video file), the whole picture is zoomed.
+
+  stageAt(src) {
+    if (!this.scenes) {
+      return { order: ['screen'], screen: { x: 0, y: 0, w: this.W, h: this.H, r: 0, bw: 0, v: 1 }, camera: null, logo: null };
+    }
+    let st = this.scenes[0];
+    for (const s of this.scenes) {
+      if (s.t <= src + 0.01) st = s;
+      else break;
+    }
+    return st;
+  }
+
+  // The screen's rectangle inside the picture (null when it is not shown).
+  zoomRegion(st) {
+    const s = st && st.screen;
+    if (!s || !s.v) return null;
+    const x = Math.max(0, s.x);
+    const y = Math.max(0, s.y);
+    const w = Math.min(this.W, s.x + s.w) - x;
+    const h = Math.min(this.H, s.y + s.h) - y;
+    return w > 16 && h > 16 ? { x, y, w, h } : null;
+  }
+
+  // What a zoom at `src` works on: the screen part, read from the screen
+  // recording (sharper, and the camera stays out of it), or - without that
+  // recording - the whole picture (null: the layout shows no screen there).
+  zoomGeo(src) {
+    const st = this.stageAt(src);
+    if (this.scenes && st.screen && !st.screen.v) return null;
+    if (this.zoomSource && this.scenes && st.src && st.src.fw) {
+      const rect = this.zoomRegion(st);
+      if (rect) return { mode: 'screen', st, rect };
+    }
+    const W = this.W;
+    const H = this.H;
+    return {
+      mode: 'full',
+      st: { order: ['screen'], screen: { x: 0, y: 0, w: W, h: H, r: 0, bw: 0, v: 1 }, camera: null, logo: null },
+      rect: { x: 0, y: 0, w: W, h: H },
+    };
+  }
+
+  // The screen recording's frame for the screen layer: the part of the
+  // recording (selected area, turned, mirrored, framed) that fills the layer.
+  screenFraming(src) {
+    const s = src;
+    const crop = s.crop || { x: 0, y: 0, w: 1, h: 1 };
+    const even = (v) => Math.max(2, Math.round(v / 2) * 2);
+    const ow = even(s.fw * crop.w);
+    const oh = even(s.fh * crop.h);
+    const ox = Math.min(s.fw - ow, even(s.fw * crop.x));
+    const oy = Math.min(s.fh - oh, even(s.fh * crop.y));
+    const sw = s.turn % 180 ? oh : ow;
+    const sh = s.turn % 180 ? ow : oh;
+    const sc = Math.max(s.lw / sw, s.lh / sh) * Math.max(1, s.lz);
+    const vw = s.lw / sc;
+    const vh = s.lh / sc;
+    const sx = sw / 2 + clamp(s.px, -1, 1) * (sw - vw) / 2 - vw / 2;
+    const sy = sh / 2 + clamp(s.py, -1, 1) * (sh - vh) / 2 - vh / 2;
+    return { ox, oy, ow, oh, sw, sh, sx, sy, q: vw / s.lw };
+  }
+
+  // A zoom stops where the layout changes.
+  zoomEnd(z) {
+    const next = this.scenes ? this.scenes.find((s) => s.t > z.a + 0.05) : null;
+    return Math.min(z.b, next ? next.t : Infinity, this.duration);
+  }
+
+  zoomView(z, r) {
+    const w = r.w / z.z;
+    const h = r.h / z.z;
+    return {
+      x: clamp(z.cx * this.W - w / 2, r.x, r.x + r.w - w),
+      y: clamp(z.cy * this.H - h / 2, r.y, r.y + r.h - h),
+      w,
+      h,
+    };
+  }
+
+  camAbove(st) {
+    const cam = st.camera;
+    if (!cam || !cam.v) return null;
+    const o = st.order || [];
+    return o.indexOf('camera') > o.indexOf('screen') ? cam : null;
+  }
+
+  // The zoom on at `src`, how far in it is (0..1, eased) and its geometry.
+  zoomAt(src) {
+    for (const z of this.zooms) {
+      const end = this.zoomEnd(z);
+      if (src < z.a || src >= end) continue;
+      const geo = this.zoomGeo(z.a);
+      if (!geo) return null;
+      const ramp = Math.min(0.5, (end - z.a) / 3);
+      const e = smooth(clamp(Math.min((src - z.a) / ramp, (end - src) / ramp), 0, 1));
+      return { z, e, ...geo, view: this.zoomView(z, geo.rect) };
+    }
+    return null;
+  }
+
+  // Keeps the screen recording on the same moment as the picture.
+  syncZoomVideo(hit) {
+    const zv = this.zoomVideo;
+    if (!this.zoomSource || !zv.src) return;
+    const v = this.active;
+    if (!hit || hit.mode !== 'screen' || !v) {
+      if (!zv.paused) zv.pause();
+      return;
+    }
+    const target = v.currentTime;
+    if (!this.playing) {
+      if (!zv.paused) zv.pause();
+      if (Math.abs(zv.currentTime - target) > 0.02 && !zv.seeking) zv.currentTime = target;
+      return;
+    }
+    const rate = v.playbackRate || 1;
+    const drift = zv.currentTime - target;
+    if (Math.abs(drift) > 0.25 || zv.paused) {
+      zv.currentTime = target;
+      zv.playbackRate = rate;
+      zv.play().catch(() => {});
+    } else {
+      zv.playbackRate = rate * (1 - clamp(drift * 2, -0.1, 0.1));
+    }
+  }
+
+  clearZoomCanvas() {
+    const cv = this.zoomCanvas;
+    if (!cv || !cv.dataset.on) return;
+    cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
+    delete cv.dataset.on;
+  }
+
+  // Draws the zoomed screen over the video, the camera left as it is (with
+  // its shadow drawn again over the zoomed part).
+  renderZoom() {
+    if (!this.p || !this.zooms.length) { this.clearZoomCanvas(); return; }
+    const src = this.srcOf(this.t);
+    const hit = src == null ? null : this.zoomAt(src);
+    const editing = hit && this.zoomSel === hit.z.id && !this.playing;
+    const v = this.active;
+    this.syncZoomVideo(hit && !editing ? hit : null);
+    if (!hit || editing || hit.e <= 0.001 || !v || !v.videoWidth) { this.clearZoomCanvas(); return; }
+    const zv = this.zoomVideo;
+    if (hit.mode === 'screen' && !(zv.videoWidth && zv.readyState >= 2)) return; // still loading
+    const cv = this.zoomCanvas;
+    const box = cv.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.max(1, Math.round(box.width * dpr));
+    const ch = Math.max(1, Math.round(box.height * dpr));
+    if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+    const k = cw / this.W;
+    const kv = v.videoWidth / this.W;
+    const { rect: r, view: t, st, e } = hit;
+    const cur = { x: r.x + (t.x - r.x) * e, y: r.y + (t.y - r.y) * e, w: r.w + (t.w - r.w) * e, h: r.h + (t.h - r.h) * e };
+    const g = cv.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, cw, ch);
+    g.save();
+    const s = st.screen;
+    const bw = s.bw || 0;
+    const inner = new Path2D();
+    inner.roundRect((s.x + bw) * k, (s.y + bw) * k, Math.max(1, s.w - 2 * bw) * k, Math.max(1, s.h - 2 * bw) * k, Math.max(0, (s.r || 0) - bw) * k);
+    g.clip(inner);
+    if (hit.mode === 'screen') {
+      // the recording's pixels, through the same selection/turn/mirror/framing
+      // as the screen layer: visual coords map onto the picture by `sc`
+      const f = this.screenFraming(st.src);
+      const vx = f.sx + (cur.x - st.src.lx) * f.q;
+      const vy = f.sy + (cur.y - st.src.ly) * f.q;
+      const sc = (r.w / (cur.w * f.q)) * k;
+      g.setTransform(sc, 0, 0, sc, r.x * k - vx * sc, r.y * k - vy * sc);
+      if (st.src.flip) g.transform(-1, 0, 0, 1, f.sw, 0);
+      const t = st.src.turn;
+      if (t === 90) g.transform(0, 1, -1, 0, f.oh, 0);
+      else if (t === 180) g.transform(-1, 0, 0, -1, f.ow, f.oh);
+      else if (t === 270) g.transform(0, -1, 1, 0, 0, f.ow);
+      const kx = zv.videoWidth / st.src.fw;
+      const ky = zv.videoHeight / st.src.fh;
+      g.drawImage(zv, f.ox * kx, f.oy * ky, f.ow * kx, f.oh * ky, 0, 0, f.ow, f.oh);
+      g.setTransform(1, 0, 0, 1, 0, 0);
+    } else {
+      g.drawImage(v, cur.x * kv, cur.y * kv, cur.w * kv, cur.h * kv, r.x * k, r.y * k, r.w * k, r.h * k);
+    }
+    const cam = this.camAbove(st);
+    if (cam) {
+      const cp = new Path2D();
+      cp.roundRect(cam.x * k, cam.y * k, cam.w * k, cam.h * k, Math.min(cam.r || 0, cam.w / 2, cam.h / 2) * k);
+      if (cam.sh) {
+        g.save();
+        g.shadowColor = 'rgba(0,0,0,0.55)';
+        g.shadowBlur = 50 * k;
+        g.shadowOffsetY = 18 * k;
+        g.fillStyle = '#000';
+        g.fill(cp);
+        g.restore();
+      }
+      g.globalCompositeOperation = 'destination-out';
+      g.fill(cp);
+    }
+    if (st.logo) {
+      g.globalCompositeOperation = 'destination-out';
+      g.fillRect(st.logo.x * k, st.logo.y * k, st.logo.w * k, st.logo.h * k);
+    }
+    g.restore();
+    cv.dataset.on = '1';
+  }
+
+  // The selected zoom's box over the picture (the area that will fill the
+  // screen), and the screen's frame around it.
+  renderZoomBox() {
+    const layer = this.zoomLayer;
+    if (!layer || !this.p) return;
+    const d = this.zoomDrag;
+    const pct = (x, W) => `${(x / W) * 100}%`;
+    const place = (r) => `left:${pct(r.x, this.W)};top:${pct(r.y, this.H)};width:${pct(r.w, this.W)};height:${pct(r.h, this.H)}`;
+    let html = '';
+    if (d && d.mode === 'draw' && d.rect) {
+      html = `<div class="zoom-stage" style="${place(d.region)}"></div><div class="zoom-box drawing" style="${place(d.rect)}"></div>`;
+    } else if (this.zoomSel && !this.playing) {
+      const z = this.zooms.find((x) => x.id === this.zoomSel);
+      const src = this.srcOf(this.t);
+      if (z && src != null && src >= z.a && src <= this.zoomEnd(z)) {
+        const geo = this.zoomGeo(z.a);
+        const rect = geo && geo.rect;
+        if (rect) {
+          const v = this.zoomView(z, rect);
+          html = `<div class="zoom-stage" style="${place(rect)}"></div>
+            <div class="zoom-box" data-zoom="${z.id}" style="${place(v)}" title="Arraste para mover; puxe um canto para mudar o zoom">
+              <span class="zl">Zoom ${Math.round(z.z * 100)}%</span>
+              <i class="h nw" data-h="nw"></i><i class="h ne" data-h="ne"></i><i class="h sw" data-h="sw"></i><i class="h se" data-h="se"></i>
+            </div>`;
+        }
+      }
+    }
+    if (layer.dataset.html !== html) {
+      layer.innerHTML = html;
+      layer.dataset.html = html;
+    }
+  }
+
+  startZoomDraw() {
+    if (!this.p) return;
+    const src = this.srcOf(this.t);
+    if (src == null) {
+      this.toast('Pare a agulha num trecho da aula (fora da transição) para marcar o zoom.', 'info', 5000);
+      return;
+    }
+    if (!this.zoomGeo(src)) {
+      this.toast('Neste trecho a tela não aparece no layout: não há o que aproximar.', 'info', 5000);
+      return;
+    }
+    this.pause();
+    this.closePops();
+    if (this.blurDrawing) this.endBlurDraw();
+    this.setFxSel(null, null);
+    this.zoomDrawing = true;
+    this.zoomLayer.classList.add('drawing');
+    this.zoomFlag.hidden = false;
+    $('#cut-zoomfx').classList.add('active');
+    this.renderAll();
+  }
+
+  endZoomDraw() {
+    this.zoomDrawing = false;
+    this.zoomLayer.classList.remove('drawing');
+    this.zoomFlag.hidden = true;
+    $('#cut-zoomfx').classList.remove('active');
+  }
+
+  zoomPoint(e) {
+    const r = this.zoomLayer.getBoundingClientRect();
+    return { x: clamp(((e.clientX - r.left) / r.width) * this.W, 0, this.W), y: clamp(((e.clientY - r.top) / r.height) * this.H, 0, this.H) };
+  }
+
+  defaultZoom() {
+    try { return clamp(Number(localStorage.getItem('zoom-scale')) || 1.5, ZOOM_MIN, ZOOM_MAX); } catch { return 1.5; }
+  }
+
+  zoomDown(e) {
+    if (e.button !== 0) return;
+    const p = this.zoomPoint(e);
+    if (this.zoomDrawing) {
+      const src = this.srcOf(this.t);
+      const geo = src == null ? null : this.zoomGeo(src);
+      const region = geo && geo.rect;
+      if (!region) return;
+      this.zoomDrag = { mode: 'draw', p0: p, region, rect: null };
+    } else {
+      const box = e.target.closest('[data-zoom]');
+      const z = box && this.zooms.find((x) => x.id === box.dataset.zoom);
+      if (!z) return;
+      this.zoomDrag = { mode: e.target.dataset.h ? 'resize' : 'move', id: z.id, p0: p, orig: { ...z }, before: this.snapshot(), moved: false };
+    }
+    this.zoomLayer.classList.add('dragging');
+    try { this.zoomLayer.setPointerCapture(e.pointerId); } catch { /* not a live pointer */ }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  zoomMove(e) {
+    const d = this.zoomDrag;
+    if (!d) return;
+    const p = this.zoomPoint(e);
+    if (d.mode === 'draw') {
+      const r = d.region;
+      const aspect = r.w / r.h;
+      let w = Math.abs(p.x - d.p0.x);
+      if (w < 8) { d.rect = null; this.renderZoomBox(); return; }
+      w = clamp(Math.max(w, Math.abs(p.y - d.p0.y) * aspect), r.w / ZOOM_MAX, r.w / ZOOM_MIN);
+      const h = w / aspect;
+      const x = p.x >= d.p0.x ? d.p0.x : d.p0.x - w;
+      const y = p.y >= d.p0.y ? d.p0.y : d.p0.y - h;
+      d.rect = { x: clamp(x, r.x, r.x + r.w - w), y: clamp(y, r.y, r.y + r.h - h), w, h };
+      this.renderZoomBox();
+      return;
+    }
+    const z = this.zooms.find((x) => x.id === d.id);
+    if (!z) return;
+    const dx = p.x - d.p0.x;
+    const dy = p.y - d.p0.y;
+    if (!d.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+    d.moved = true;
+    const geo = this.zoomGeo(z.a);
+    const rect = geo && geo.rect;
+    if (!rect) return;
+    if (d.mode === 'move') {
+      // the center, kept so that the box stays inside the screen
+      const v = this.zoomView(d.orig, rect);
+      const nx = clamp(v.x + dx, rect.x, rect.x + rect.w - v.w);
+      const ny = clamp(v.y + dy, rect.y, rect.y + rect.h - v.h);
+      z.cx = (nx + v.w / 2) / this.W;
+      z.cy = (ny + v.h / 2) / this.H;
+    } else {
+      // a corner: the size around the same center
+      const v = this.zoomView(d.orig, rect);
+      const cx = v.x + v.w / 2;
+      const w = clamp(Math.max(Math.abs(p.x - cx), Math.abs(p.y - (v.y + v.h / 2)) * (rect.w / rect.h)) * 2, rect.w / ZOOM_MAX, rect.w / ZOOM_MIN);
+      z.z = Math.round((rect.w / w) * 100) / 100;
+    }
+    this.renderZoomBox();
+    this.renderBubble();
+  }
+
+  zoomUp(e) {
+    const d = this.zoomDrag;
+    if (!d) return;
+    this.zoomDrag = null;
+    this.zoomLayer.classList.remove('dragging');
+    try { this.zoomLayer.releasePointerCapture(e.pointerId); } catch { /* released */ }
+    if (d.mode === 'draw') {
+      this.endZoomDraw();
+      const r = d.region;
+      let center;
+      let scale;
+      if (d.rect) {
+        center = { x: d.rect.x + d.rect.w / 2, y: d.rect.y + d.rect.h / 2 };
+        scale = r.w / d.rect.w;
+      } else {
+        center = d.p0;
+        scale = this.defaultZoom();
+      }
+      this.addZoom(center, scale);
+      return;
+    }
+    if (d.moved) {
+      const z = this.zooms.find((x) => x.id === d.id);
+      if (z) {
+        z.cx = Math.round(z.cx * 10000) / 10000;
+        z.cy = Math.round(z.cy * 10000) / 10000;
+        if (d.mode === 'resize') try { localStorage.setItem('zoom-scale', String(z.z)); } catch { /* private */ }
+      }
+      this.pushHistory(d.before);
+      this.saveSoon();
+      this.renderAll();
+    }
+  }
+
+  addZoom(center, scale) {
+    const src = this.srcOf(this.t);
+    if (src == null) return;
+    let a = null;
+    let b = null;
+    if (this.sel) {
+      a = this.srcOf(this.sel.a);
+      b = this.srcOf(Math.max(this.sel.a, this.sel.b - 1e-3));
+    }
+    const fromSel = a != null && b != null && b - a >= 0.6;
+    if (!fromSel) {
+      a = src;
+      b = Math.min(this.duration, src + 4);
+    }
+    const z = {
+      id: `z${Date.now().toString(36)}`, a, b,
+      cx: Math.round((center.x / this.W) * 10000) / 10000,
+      cy: Math.round((center.y / this.H) * 10000) / 10000,
+      z: Math.round(clamp(scale, ZOOM_MIN, ZOOM_MAX) * 100) / 100,
+    };
+    this.pushHistory(this.snapshot());
+    this.zooms = [...this.zooms, z].sort((x, y) => x.a - y.a);
+    this.setFxSel('zoom', z.id);
+    this.sel = null;
+    this.focus = -1;
+    this.saveSoon();
+    this.renderAll();
+    this.toast(`Zoom de ${Math.round(z.z * 100)}% por ${fmtLen(this.zoomEnd(z) - z.a)}. Ajuste a área no vídeo e as pontas na faixa verde.`, 'ok', 5000);
+  }
+
+  deleteZoom(id) {
+    if (!this.zooms.some((z) => z.id === id)) return;
+    this.pushHistory(this.snapshot());
+    this.zooms = this.zooms.filter((z) => z.id !== id);
+    this.zoomSel = null;
+    this.saveSoon();
+    this.renderAll();
+    this.toast('Zoom removido. Ctrl+Z desfaz.', 'ok', 2500);
+  }
+
+  scaleZoom(id, step) {
+    const z = this.zooms.find((x) => x.id === id);
+    if (!z) return;
+    this.pushHistory(this.snapshot());
+    z.z = Math.round(clamp(z.z + step, ZOOM_MIN, ZOOM_MAX) * 100) / 100;
+    try { localStorage.setItem('zoom-scale', String(z.z)); } catch { /* private */ }
+    this.saveSoon();
+    this.renderAll();
+  }
+
+  // For the export: each zoom with the screen's rectangle (in even pixels),
+  // the area it ends on, and two images made here like the preview: where the
+  // zoomed screen shows (not under the camera nor the logo) and the camera's
+  // shadow over it.
+  async exportZooms() {
+    const out = [];
+    const even = (v) => Math.round(v / 2) * 2;
+    for (const z of this.zooms) {
+      const geo = this.zoomGeo(z.a);
+      const end = this.zoomEnd(z);
+      if (!geo || end - z.a < 0.3) continue;
+      const { st, rect, mode } = geo;
+      const rx = Math.min(this.W - 16, even(rect.x));
+      const ry = Math.min(this.H - 16, even(rect.y));
+      const rw = Math.max(16, Math.min(this.W - rx, even(rect.w)));
+      const rh = Math.max(16, Math.min(this.H - ry, even(rect.h)));
+      const region = { x: rx, y: ry, w: rw, h: rh };
+      const v = this.zoomView(z, region);
+      const item = { id: z.id, a: z.a, b: end, cx: z.cx, cy: z.cy, z: z.z, rx, ry, rw, rh, ratio: v.w / rw, from: mode === 'screen' ? 'screen' : 'main' };
+      if (mode === 'screen') {
+        // the screen recording, cut and turned like the layer, then the
+        // part of it behind the screen's rectangle
+        const s = st.src;
+        const f = this.screenFraming(s);
+        const turn = { 90: 'transpose=1,', 180: 'transpose=1,transpose=1,', 270: 'transpose=2,' }[s.turn] || '';
+        const cw = even(rw * f.q);
+        const ch = even(rh * f.q);
+        const cx = clamp(even(f.sx + (rx - s.lx) * f.q), 0, Math.max(0, f.sw - cw));
+        const cy = clamp(even(f.sy + (ry - s.ly) * f.q), 0, Math.max(0, f.sh - ch));
+        item.pre = `crop=${f.ow}:${f.oh}:${f.ox}:${f.oy},${turn}${s.flip ? 'hflip,' : ''}crop=${cw}:${ch}:${cx}:${cy}`;
+        item.zx = (v.x - rx) * (cw / rw);
+        item.zy = (v.y - ry) * (ch / rh);
+        Object.assign(item, await this.zoomImages(st, region));
+      } else {
+        item.pre = `crop=${rw}:${rh}:${rx}:${ry}`;
+        item.zx = v.x - rx;
+        item.zy = v.y - ry;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  async zoomImages(st, r) {
+    const png = async (cv) => (await cv.convertToBlob({ type: 'image/png' })).arrayBuffer();
+    const s = st.screen;
+    const bw = s.bw || 0;
+    const screenPath = (g) => {
+      g.beginPath();
+      g.roundRect(s.x + bw - r.x, s.y + bw - r.y, Math.max(1, s.w - 2 * bw), Math.max(1, s.h - 2 * bw), Math.max(0, (s.r || 0) - bw));
+    };
+    const cam = this.camAbove(st);
+    const camPath = (g) => {
+      g.beginPath();
+      g.roundRect(cam.x - r.x, cam.y - r.y, cam.w, cam.h, Math.min(cam.r || 0, cam.w / 2, cam.h / 2));
+    };
+    const m = new OffscreenCanvas(r.w, r.h);
+    const g = m.getContext('2d');
+    g.fillStyle = '#000';
+    g.fillRect(0, 0, r.w, r.h);
+    g.fillStyle = '#fff';
+    screenPath(g);
+    g.fill();
+    g.fillStyle = '#000';
+    if (cam) { camPath(g); g.fill(); }
+    if (st.logo) g.fillRect(st.logo.x - r.x, st.logo.y - r.y, st.logo.w, st.logo.h);
+    const mask = await png(m);
+    let shadow = null;
+    if (cam && cam.sh) {
+      const sc = new OffscreenCanvas(r.w, r.h);
+      const h = sc.getContext('2d');
+      h.save();
+      screenPath(h);
+      h.clip();
+      h.shadowColor = 'rgba(0,0,0,0.55)';
+      h.shadowBlur = 50;
+      h.shadowOffsetY = 18;
+      h.fillStyle = '#000';
+      camPath(h);
+      h.fill();
+      h.restore();
+      h.globalCompositeOperation = 'destination-out';
+      camPath(h);
+      h.fill();
+      if (st.logo) h.fillRect(st.logo.x - r.x, st.logo.y - r.y, st.logo.w, st.logo.h);
+      shadow = await png(sc);
+    }
+    return { mask, shadow };
+  }
+
   // ---------------------------------------------------------------- rendering
 
   renderAll() {
@@ -1920,6 +2539,8 @@ export class Cutter {
     $('#cut-transition').classList.toggle('muted', !this.trans);
     if (!this.fillerPop.hidden) this.renderFillerPop(); // a selection made with it open
     this.renderBlurs(true);
+    this.renderZoom();
+    this.renderZoomBox();
     const marks = this.markers.filter((m) => this.outOfSrc(m) != null).length;
     $('#cut-marks-n').textContent = marks ? String(marks) : '';
     $('#cut-marks').title = marks
@@ -1946,6 +2567,7 @@ export class Cutter {
     if (rem > 0) parts.push(`<span class="neg">−${fmtLen(rem)} cortados</span>`);
     if (nT) parts.push(`${nT} ${nT === 1 ? 'transição' : 'transições'}`);
     if (this.introDur()) parts.push(`intro ${fmtLen(this.introDur())}`);
+    if (this.zooms.length) parts.push(`${this.zooms.length} ${this.zooms.length === 1 ? 'zoom' : 'zooms'}`);
     if (this.blurs.length) parts.push(`${this.blurs.length} ${this.blurs.length === 1 ? 'desfoque' : 'desfoques'}`);
     $('#cut-summary').innerHTML = parts.join(' · ');
   }
@@ -1982,6 +2604,17 @@ export class Cutter {
         <button class="bub" data-act="blur-auto" title="Estica até quando essa área muda na tela">${icon('wand', 14)} Achar duração</button>
         <button class="bub danger" data-act="blur-del">${icon('trash', 14)} Remover <kbd>Del</kbd></button>
         <button class="bub-x" data-act="blur-off" title="Fechar (Esc)">${icon('x', 14)}</button>`;
+      this.placeBubble((this.xOf(spans[0][0]) + this.xOf(spans[spans.length - 1][1])) / 2);
+    } else if (this.zoomSel && this.zooms.some((x) => x.id === this.zoomSel)) {
+      const z = this.zooms.find((x) => x.id === this.zoomSel);
+      const spans = this.blurOut(this.fxSpan('zoom', z));
+      if (!spans.length) { b.hidden = true; return; }
+      b.innerHTML = `
+        <span class="bub-len">Zoom ${Math.round(z.z * 100)}% · ${fmtLen(this.zoomEnd(z) - z.a)}${(this.zoomGeo(z.a) || {}).mode === 'full' ? ' · vídeo todo' : ''}</span>
+        <button class="bub" data-act="zoom-out" title="Menos zoom">${icon('minus', 14)}</button>
+        <button class="bub" data-act="zoom-in" title="Mais zoom">${icon('plus', 14)}</button>
+        <button class="bub danger" data-act="zoom-del">${icon('trash', 14)} Remover <kbd>Del</kbd></button>
+        <button class="bub-x" data-act="fx-off" title="Fechar (Esc)">${icon('x', 14)}</button>`;
       this.placeBubble((this.xOf(spans[0][0]) + this.xOf(spans[spans.length - 1][1])) / 2);
     } else {
       b.hidden = true;
@@ -2085,23 +2718,23 @@ export class Cutter {
     const pps = this.pps;
     const v0 = this.viewStart;
     const strip = this.thumbs && this.thumbs.sheets.length ? STRIP : 0;
-    const lane = this.blurs.length ? LANE : 0;
-    const top = RULER + 4 + strip + lane;
+    const lanes = this.lanes();
+    const top = RULER + 4 + strip + lanes.length * LANE;
     const th = H - top - 6;
     const mid = top + th / 2;
     const font = '"Segoe UI Variable Text", "Segoe UI", sans-serif';
     ctx.clearRect(0, 0, W, H);
 
-    // blurred areas: a blue lane (each bar's ends can be dragged)
-    if (lane) {
-      const ly = this.laneY() + 1;
-      for (const b of this.blurs) {
-        const on = b.id === this.blurSel;
-        for (const [o0, o1] of this.blurOut(b)) {
+    // effect lanes: zooms (green) and blurred areas (blue); each bar's ends can be dragged
+    for (const { kind, y } of lanes) {
+      const ly = y + 1;
+      for (const b of this.fxList(kind)) {
+        const on = b.id === this.fxSelected(kind);
+        for (const [o0, o1] of this.blurOut(this.fxSpan(kind, b))) {
           const x0 = (o0 - v0) * pps;
           const x1 = (o1 - v0) * pps;
           if (x1 < 0 || x0 > W) continue;
-          ctx.fillStyle = on ? BLUE : 'rgba(62,199,255,0.55)';
+          ctx.fillStyle = kind === 'zoom' ? (on ? GREEN : 'rgba(62,224,143,0.55)') : (on ? BLUE : 'rgba(62,199,255,0.55)');
           ctx.beginPath();
           ctx.roundRect(x0, ly, Math.max(3, x1 - x0), LANE - 4, 3);
           ctx.fill();

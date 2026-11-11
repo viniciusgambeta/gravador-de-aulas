@@ -59,7 +59,7 @@
             <button data-o="v"><span class="o-ico v"></span> Vertical <small>9:16</small></button>
           </div>
           <div class="layout-grid" id="layout-grid"></div>
-          <p class="note">Cada layout guarda seus ajustes. Clique duas vezes no nome para renomear. Durante a gravação, troque com <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd>…<kbd>9</kbd>.</p>
+          <p class="note">Cada layout guarda seus ajustes. Clique duas vezes no nome para renomear. Durante a gravação, troque com <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd>…<kbd>9</kbd>. Para dar zoom onde está o mouse: <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> (de novo para sair).</p>
           <div class="menu preset-menu" id="preset-menu" hidden></div>
           <div class="menu" id="layout-menu" hidden>
             <button data-menu-act="rename"><i data-icon="pencil" data-size="15"></i> Renomear</button>
@@ -250,6 +250,14 @@
         <div class="set-row">
           <div class="set-label"><b>Minimizar o app ao começar a gravar</b><small>Desligado, o estúdio continua aberto (ele nunca aparece no vídeo).</small></div>
           <input type="checkbox" class="switch" id="set-minimize" />
+        </div>
+        <div class="set-row">
+          <div class="set-label"><b>Gravar a tela à parte, para os zooms</b><small>O zoom do editor aproxima só a tela, nítido, e a câmera fica como está. Ocupa mais espaço enquanto a aula não é exportada. Desligado, o zoom aproxima a imagem inteira.</small></div>
+          <input type="checkbox" class="switch" id="set-zoomsrc" />
+        </div>
+        <div class="set-row">
+          <div class="set-label"><b>Zoom do atalho Alt+Shift+Z</b><small>Quanto o zoom marcado na gravação aproxima (dá para mudar cada um no editor).</small></div>
+          <div class="select" style="width:110px;flex:none"><select id="set-zoomscale"><option value="1.25">125%</option><option value="1.5">150%</option><option value="1.75">175%</option><option value="2">200%</option><option value="2.5">250%</option></select></div>
         </div>
         <div class="set-row">
           <div class="set-label"><b>Sincronia da voz com a boca</b><small id="set-sync-note">—</small></div>
@@ -545,7 +553,11 @@
         <div class="cut-rate-flag" id="cut-rate-flag" hidden>2×</div>
         <video id="cut-video-t" preload="auto"></video>
         <div class="cut-removed-flag" id="cut-removed-flag" hidden><i data-icon="scissors" data-size="14"></i> Este trecho será removido</div>
+        <canvas class="cut-zoom-canvas" id="cut-zoom-canvas"></canvas>
+        <video id="cut-zoomsrc" muted preload="auto" hidden></video>
         <div class="cut-blurs" id="cut-blurs"></div>
+        <div class="cut-zooms" id="cut-zooms"></div>
+        <div class="cut-blur-flag zoom" id="cut-zoom-flag" hidden><i data-icon="zoomIn" data-size="14"></i> Clique no ponto da tela a aproximar (ou arraste a área) · Esc cancela</div>
         <div class="cut-blur-flag" id="cut-blur-flag" hidden><i data-icon="eyeOff" data-size="14"></i> Arraste sobre o vídeo a área a desfocar · Esc cancela</div>
       </div>
     </div>
@@ -603,6 +615,7 @@
             </div>
           </div>
         </div>
+        <button class="btn sm" id="cut-zoomfx" title="Aproxima uma área da tela, com animação de entrada e saída (Shift+Z)"><i data-icon="zoomIn" data-size="15"></i> Zoom</button>
         <button class="btn sm" id="cut-blur" title="Desfoca uma área do vídeo, como uma senha ou chave de API (B)"><i data-icon="eyeOff" data-size="15"></i> Desfocar</button>
         <button class="btn sm" id="cut-marks"><i data-icon="flag" data-size="15"></i> Erros <span class="count" id="cut-marks-n"></span></button>
         <span class="divider"></span>
@@ -629,7 +642,7 @@
         </div>
       </div>
     </div>
-    <p class="cut-hint"><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> volta · pausa · acelera · <b>Arraste</b> para selecionar (gruda entre as palavras; <kbd>Alt</kbd> solta) e <kbd>Del</kbd> remove · <kbd>N</kbd> próximo erro/vício · <kbd>M</kbd> marca · <kbd>+</kbd> <kbd>−</kbd> <kbd>Z</kbd> zoom · <kbd>Enter</kbd> ouve a emenda · <kbd>T</kbd> transição · <kbd>B</kbd> desfoca</p>
+    <p class="cut-hint"><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> volta · pausa · acelera · <b>Arraste</b> para selecionar (gruda entre as palavras; <kbd>Alt</kbd> solta) e <kbd>Del</kbd> remove · <kbd>N</kbd> próximo erro/vício · <kbd>M</kbd> marca · <kbd>+</kbd> <kbd>−</kbd> <kbd>Z</kbd> zoom · <kbd>Enter</kbd> ouve a emenda · <kbd>T</kbd> transição · <kbd>B</kbd> desfoca · <kbd>Shift</kbd>+<kbd>Z</kbd> zoom</p>
   </section>
 
   <!-- ============================================================ export progress -->

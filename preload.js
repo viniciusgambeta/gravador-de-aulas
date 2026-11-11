@@ -15,6 +15,10 @@ contextBridge.exposeInMainWorld('api', {
   showItem: (p) => ipcRenderer.invoke('shell:showItem', p),
   openPath: (p) => ipcRenderer.invoke('shell:openPath', p),
   checkUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
+  zoom: {
+    cursor: (displayId) => ipcRenderer.invoke('zoom:cursor', displayId),
+    frame: (rect) => ipcRenderer.send('zoom:frame', rect),
+  },
   openRelease: (url) => ipcRenderer.invoke('app:openRelease', url),
 
   media: {

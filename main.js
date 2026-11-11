@@ -218,6 +218,7 @@ const SHORTCUTS = [
   ['Alt+Shift+R', 'record'],
   ['Alt+Shift+P', 'pause'],
   ['Alt+Shift+M', 'mark'],
+  ['Alt+Shift+Z', 'zoom'],
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [`Alt+Shift+${n}`, `layout:${n - 1}`]),
 ];
 
@@ -822,13 +823,59 @@ async function runExport(job) {
 
     // ---- video
     const vInputs = ['-i', job.source];
-    // Blurred boxes (passwords, keys): a strong blur over each box while it
-    // is on, burned in before the cuts (their times are source times, in
-    // frames like the cuts).
+    // Zooms (only the screen part of the picture, eased in and out) and then
+    // blurred boxes (passwords, keys), burned in before the cuts: their times
+    // are source times, counted in frames like the cuts.
+    const zoomFile = job.zoomSource && fs.existsSync(job.zoomSource) ? job.zoomSource : null;
+    const zooms = (job.zooms || []).filter((z) => z && z.b > z.a && z.rw >= 16 && z.rh >= 16 && (z.from !== 'screen' || zoomFile));
     const blurs = (job.blurs || []).filter((b) => b && b.b > b.a && b.w > 0 && b.h > 0);
     let vGraph;
-    if (blurs.length) {
-      vGraph = [`[0:v]fps=${fps},${FIT},format=yuv420p,split=${blurs.length + 1}[bl0]${blurs.map((_, k) => `[bc${k}]`).join('')}`];
+    if (zooms.length || blurs.length) {
+      const fromMain = zooms.filter((z) => z.from !== 'screen');
+      vGraph = [`[0:v]fps=${fps},${FIT},format=yuv420p${fromMain.length ? `,split=${1 + fromMain.length}` : ''}[zm0]${zooms.map((z, k) => (z.from !== 'screen' ? `[zc${k}]` : '')).join('')}`];
+      for (const [k, z] of zooms.entries()) {
+        const f0 = Math.max(0, Math.round((z.a + vOff) * fps));
+        const N = Math.max(2, Math.round((z.b - z.a) * fps));
+        const R = Math.max(1, Math.round(Math.min(0.5, (z.b - z.a) / 3) * fps));
+        // eased 0..1..0: smoothstep of the ramp in and out
+        const P = `clip(min(in/${R},(${N - 1}-in)/${R}),0,1)`;
+        const E = `(${P}*${P}*(3-2*${P}))`;
+        const inputs = () => vInputs.filter((x) => x === '-i').length;
+        const loopImage = async (name, data) => {
+          const file = path.join(tmp, `zoom${k}-${name}.png`);
+          await fsp.writeFile(file, Buffer.from(data));
+          vInputs.push('-loop', '1', '-framerate', String(fps), '-t', (N / fps + 0.1).toFixed(3), '-i', file);
+          return inputs() - 1;
+        };
+        // what is zoomed: the screen recording (its stretch only) or the picture
+        let source;
+        if (z.from === 'screen') {
+          vInputs.push('-ss', Math.max(0, z.a + vOff).toFixed(3), '-t', (N / fps + 0.5).toFixed(3), '-i', zoomFile);
+          source = `[${inputs() - 1}:v]fps=${fps},setpts=PTS-STARTPTS,trim=end_frame=${N},setpts=PTS-STARTPTS,${z.pre}`;
+        } else {
+          source = `[zc${k}]trim=start_frame=${f0}:end_frame=${f0 + N},setpts=PTS-STARTPTS,${z.pre}`;
+        }
+        const mi = z.mask ? await loopImage('mask', z.mask) : -1;
+        const si = z.shadow ? await loopImage('shadow', z.shadow) : -1;
+        const shift = `setpts=PTS-STARTPTS+${f0}/(${fps}*TB)`;
+        // the visible window eases from the whole screen to the zoomed area and back
+        vGraph.push(`${source},zoompan=z='1/(1+(${z.ratio.toFixed(5)}-1)*${E})':x='${z.zx.toFixed(2)}*${E}':y='${z.zy.toFixed(2)}*${E}':d=1:s=${z.rw}x${z.rh}:fps=${fps},format=yuva420p[zz${k}]`);
+        if (mi >= 0) {
+          vGraph.push(`[${mi}:v]format=gray,trim=end_frame=${N},setpts=PTS-STARTPTS[zk${k}]`);
+          vGraph.push(`[zz${k}][zk${k}]alphamerge,${shift}[za${k}]`);
+        } else {
+          vGraph.push(`[zz${k}]${shift}[za${k}]`);
+        }
+        if (si >= 0) {
+          vGraph.push(`[zm${k}][za${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zo${k}]`);
+          vGraph.push(`[${si}:v]format=rgba,trim=end_frame=${N},${shift}[zs${k}]`);
+          vGraph.push(`[zo${k}][zs${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zm${k + 1}]`);
+        } else {
+          vGraph.push(`[zm${k}][za${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zm${k + 1}]`);
+        }
+      }
+      // the blurs hide what is shown: zoomed in or not
+      vGraph.push(`[zm${zooms.length}]${blurs.length ? `split=${1 + blurs.length}` : 'null'}[bl0]${blurs.map((_, k) => `[bc${k}]`).join('')}`);
       const px = (v, size) => Math.round((Math.min(1, Math.max(0, v)) * size) / 2) * 2;
       blurs.forEach((b, k) => {
         const bx = Math.min(W - 2, px(b.x, W));
@@ -855,7 +902,7 @@ async function runExport(job) {
       vGraph.push(`[v${i}]trim=start_frame=${f0}:end_frame=${f0 + frames(it.b - it.a)},setpts=PTS-STARTPTS,${FIT},format=yuv420p[sv${i}]`);
     });
     const vOrder = [];
-    let vNext = 1;
+    let vNext = vInputs.filter((x) => x === '-i').length;
     if (intro) {
       const c = clipInputs(vInputs, intro, fps, intro.duration, vNext);
       vNext = c.next;
@@ -1012,6 +1059,7 @@ async function runExport(job) {
         audioDelay: delayMs,
         markers: job.markers || [],
         blurs: job.blurs || [],
+        zooms: (job.zooms || []).map(({ id, a, b, cx, cy, z }) => ({ id, a, b, cx, cy, z })),
         finalDuration: total,
         introApplied: !!intro || !!job.introApplied,
       };
@@ -1092,9 +1140,13 @@ async function galleryItemFromFolder(folder) {
       inserts: fromOriginals ? (proj.inserts || []) : [],
       audioDelay: fromOriginals ? proj.audioDelay : 0,
       preview: fromOriginals && exists(originalsAbs.preview) ? originalsAbs.preview : null,
+      zoomSource: !fromOriginals ? null
+        : exists(originalsAbs.zoomsrc) ? originalsAbs.zoomsrc : exists(originalsAbs.screen) ? originalsAbs.screen : null,
       markers: fromOriginals ? (proj.markers || []) : [],
       // the exported file already has them burned in
       blurs: fromOriginals ? (proj.blurs || []) : [],
+      zooms: fromOriginals ? (proj.zooms || []) : [],
+      scenes: fromOriginals ? (proj.scenes || null) : null,
       finalPath: fromOriginals ? path.join(folder, `${title}.mp4`) : main,
       tracks: fromOriginals
         ? ['camera', 'screen'].filter((k) => exists(originalsAbs[k])).map((k) => ({
@@ -1294,6 +1346,52 @@ async function selectRegion(displayId) {
     ipcMain.on('region:done', (_e, rect) => done(rect));
     regionWin.on('closed', () => done(null));
   });
+}
+
+// Zoom while recording (Alt+Shift+Z): where the mouse is, and a frame on the
+// real screen around the area that will be shown zoomed in. The frame is left
+// out of the recording (content protection), like the toolbar.
+function displayFor(displayId) {
+  return screen.getAllDisplays().find((d) => String(d.id) === String(displayId)) || null;
+}
+
+let zoomWin = null;
+function showZoomFrame(rect) {
+  if (!rect) {
+    if (zoomWin && !zoomWin.isDestroyed()) zoomWin.hide();
+    return;
+  }
+  const b = {
+    x: Math.round(rect.x) - 3, y: Math.round(rect.y) - 3,
+    width: Math.max(40, Math.round(rect.width) + 6), height: Math.max(30, Math.round(rect.height) + 6),
+  };
+  if (!zoomWin || zoomWin.isDestroyed()) {
+    zoomWin = new BrowserWindow({
+      ...b,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      movable: false,
+      focusable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      hasShadow: false,
+      show: false,
+      backgroundColor: '#00000000',
+      webPreferences: { contextIsolation: true },
+    });
+    zoomWin.setAlwaysOnTop(true, 'screen-saver');
+    zoomWin.setIgnoreMouseEvents(true);
+    zoomWin.setContentProtection(true);
+    const html = `<!doctype html><meta charset="utf-8"><style>
+      html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:600 13px "Segoe UI",sans-serif}
+      .f{position:absolute;inset:0;border:3px solid #3ee08f;border-radius:10px;box-shadow:0 0 0 1px rgba(0,0,0,.35),inset 0 0 0 1px rgba(0,0,0,.35)}
+      .t{position:absolute;left:10px;top:10px;padding:5px 10px;border-radius:7px;background:#3ee08f;color:#06240f}
+      </style><div class="f"></div><div class="t">Zoom · Alt+Shift+Z para sair</div>`;
+    zoomWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  }
+  zoomWin.setBounds(b);
+  zoomWin.showInactive();
 }
 
 // Floating "Roteiro" (script) window: always on top and left out of the recording.
@@ -1590,7 +1688,7 @@ function registerIpc() {
     await fsp.mkdir(originalsDir, { recursive: true });
     const streams = {};
     for (const key of ['main', ...tracks]) {
-      const name = { main: 'final', camera: 'camera', screen: 'tela', preview: 'previa' }[key];
+      const name = { main: 'final', camera: 'camera', screen: 'tela', preview: 'previa', zoomsrc: 'tela-zoom' }[key];
       const tempPath = path.join(originalsDir, `${name} (gravando)${ext}`);
       const ws = fs.createWriteStream(tempPath);
       ws.on('error', (err) => sendMain('rec:error', err.message));
@@ -1644,7 +1742,7 @@ function registerIpc() {
         await fsp.rm(s.tempPath, { force: true });
         done[key] = s.path;
       } catch (err) {
-        if (key === 'preview') { await fsp.rm(s.tempPath, { force: true }); continue; } // only a convenience
+        if (key === 'preview' || key === 'zoomsrc') { await fsp.rm(s.tempPath, { force: true }); continue; } // only a convenience
         warnings.push(`Não foi possível preparar um dos arquivos; a gravação bruta foi mantida. (${String(err.message).slice(0, 200)})`);
         done[key] = s.tempPath;
       }
@@ -1667,10 +1765,14 @@ function registerIpc() {
       hasAudio: info.hasAudio,
       syncMs: meta.syncMs || 0, // camera delay already compensated while recording
       audioDelay: 0,
-      originals: { main: rel(done.main), camera: rel(done.camera), screen: rel(done.screen), preview: rel(done.preview) },
+      originals: { main: rel(done.main), camera: rel(done.camera), screen: rel(done.screen), preview: rel(done.preview), zoomsrc: rel(done.zoomsrc) },
       exports: null,
       removed: [],
       markers: meta.markers || [],
+      // zooms marked while recording, and which layout was on when (to zoom
+      // only the screen part of the picture)
+      zooms: meta.zooms || [],
+      scenes: meta.scenes || null,
     });
     const stat = await fsp.stat(done.main);
     return {
@@ -1686,6 +1788,7 @@ function registerIpc() {
         key: k, source: done[k], output: path.join(folder, `${base} - ${TRACK_LABEL[k]}.mp4`),
       })),
       preview: done.preview || null,
+      zoomSource: done.zoomsrc || done.screen || null,
       warning: warnings[0] || null,
     };
   });
@@ -1709,6 +1812,12 @@ function registerIpc() {
   ipcMain.handle('media:probe', (_e, file) => probe(file));
   ipcMain.handle('media:waveform', (_e, file) => cachedAudio(file, 'onda'));
   ipcMain.handle('media:timbre', (_e, file) => cachedAudio(file, 'timbre'));
+  ipcMain.handle('zoom:cursor', (_e, displayId) => {
+    const cursor = screen.getCursorScreenPoint();
+    const d = displayFor(displayId) || screen.getDisplayNearestPoint(cursor);
+    return { cursor, bounds: d.bounds };
+  });
+  ipcMain.on('zoom:frame', (_e, rect) => showZoomFrame(rect));
   ipcMain.handle('media:regionSpan', (_e, opts) => regionSpan(opts));
   ipcMain.handle('media:thumbs', (_e, file, duration) => thumbsFor(file, duration));
   ipcMain.handle('sync:measure', async (_e, buf) => {

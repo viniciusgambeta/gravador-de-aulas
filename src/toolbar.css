@@ -98,3 +98,6 @@ button { font: inherit; color: inherit; }
 .b.mark span:empty { display: none; }
 .b.mark span { font-size: 12px; font-weight: 700; margin-left: 2px; }
 .b.mark.flash { background: #f5b84a; color: #1a1300; transition: none; }
+
+.b.zoom-on { background: #3ee08f; color: #06240f; font-weight: 700; padding: 0 12px; }
+.b.zoom-on:hover { background: #5cf0a5; }
