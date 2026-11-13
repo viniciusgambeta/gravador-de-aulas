@@ -128,9 +128,12 @@ function createMainWindow() {
 
   mainWin.on('closed', () => {
     mainWin = null;
-    if (scriptWin && !scriptWin.isDestroyed()) scriptWin.destroy();
     if (keepAwakeId != null) { powerSaveBlocker.stop(keepAwakeId); keepAwakeId = null; }
-    if (barWin && !barWin.isDestroyed()) barWin.destroy();
+    // The helper windows (toolbar, script, zoom frame, area picker) only serve
+    // the studio: a hidden one left behind kept the app running with no
+    // window, and opening it again then did nothing.
+    for (const w of [scriptWin, barWin, zoomWin, regionWin]) if (w && !w.isDestroyed()) w.destroy();
+    app.quit();
   });
 }
 
@@ -2006,8 +2009,9 @@ app.whenReady().then(async () => {
 });
 
 app.on('second-instance', () => {
-  if (!mainWin) return;
+  if (!mainWin || mainWin.isDestroyed()) return;
   if (mainWin.isMinimized()) mainWin.restore();
+  if (!mainWin.isVisible()) mainWin.show();
   mainWin.focus();
 });
 
