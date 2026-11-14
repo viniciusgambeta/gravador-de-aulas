@@ -13,6 +13,7 @@ Se a câmera ou o microfone não aparecerem: Configurações do Windows → Priv
 
 ## Recursos
 
+- **Nome da aula**: antes de cada gravação o app pergunta o nome da aula. A pasta fica "Nome da aula - 2026-11-14 12h01"; o vídeo exportado e a aula enviada ao MDE levam só o nome. Ao renomear (na galeria ou no título do editor), a pasta mantém a data.
 - **Gravação**: layouts horizontais (16:9) e verticais (9:16), cada um com seus ajustes; troca de layout ao vivo (`Alt+Shift+1…9`); 1 arquivo ou 3 (final + câmera + tela); **selecionar só uma área da tela**; logo/marca d'água; áudio do computador; contagem regressiva; barra flutuante que não aparece no vídeo; o PC não dorme durante a gravação; avisos de pouco espaço em disco e de microfone sem som.
 - **Roteiro**: janela flutuante com rolagem automática (teleprompter), invisível na gravação.
 - **Sincronia da voz com a boca**: calibre cada câmera uma vez batendo palmas (Configurações → Gravação). O atraso medido é compensado já na gravação, então os arquivos saem sincronizados.

@@ -231,6 +231,21 @@ class Transcriber {
     this.current = null; // { folder, proc, stopped }
     this.paused = false;
     this.found = null; // what was found of Python + faster-whisper
+    this.renamed = new Map(); // old folder -> new one (a lesson renamed mid-way)
+  }
+
+  // Where a lesson's folder is now.
+  where(folder) {
+    let f = folder;
+    for (let i = 0; i < 10 && this.renamed.has(f); i++) f = this.renamed.get(f);
+    return f;
+  }
+
+  // A lesson was renamed (its folder moved): follow it.
+  moved(from, to) {
+    if (!from || !to || from === to) return;
+    this.renamed.set(from, to);
+    for (const j of this.queue) if (j.folder === from) j.folder = to;
   }
 
   // Which Python has faster-whisper (the one set in Configurações, else the usual ones).
@@ -277,11 +292,20 @@ class Transcriber {
   }
 
   async mark(folder, patch) {
-    const proj = await this.readProject(folder);
-    if (!proj) return null;
-    const transcricao = { ...(proj.transcricao || {}), ...patch, at: new Date().toISOString() };
-    await this.writeProject(folder, { transcricao });
-    return { proj, transcricao };
+    for (let i = 0; ; i++) {
+      const at = this.where(folder);
+      const proj = await this.readProject(at);
+      try {
+        if (!proj) throw Object.assign(new Error('projeto.json not found'), { code: 'ENOENT' });
+        const transcricao = { ...(proj.transcricao || {}), ...patch, at: new Date().toISOString() };
+        await this.writeProject(at, { transcricao });
+        return { proj, transcricao };
+      } catch (err) {
+        // the folder was being renamed: once more at its new place
+        if (i >= 2 || err.code !== 'ENOENT') throw err;
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
   }
 
   async pump() {
@@ -302,19 +326,33 @@ class Transcriber {
     }
   }
 
-  async process({ folder, force }) {
+  async process(job) {
+    const { force } = job;
+    let { folder } = job;
+    folder = this.where(folder);
     const proj = await this.readProject(folder);
     if (!proj) throw new Error('A pasta da aula não foi encontrada.');
     const title = proj.title || path.basename(folder);
-    const say = (s) => this.notify({ folder, title, ...s });
-    const transcriptFile = path.join(folder, TRANSCRIPT_FILE);
+    const say = (s) => this.notify({ folder: this.where(folder), title, ...s });
+    // (the folder may be renamed meanwhile: its paths are looked up when used)
+    const transcriptPath = () => path.join(this.where(folder), TRANSCRIPT_FILE);
+    const transcriptFile = transcriptPath();
     const cur = this.current;
 
     // ---- the transcript
     if (force || !fs.existsSync(transcriptFile) || (proj.transcricao || {}).step !== 'textos') {
-      const abs = (p) => (p ? path.join(folder, p) : null);
-      const source = [abs(proj.originals && proj.originals.main), abs(proj.exports && proj.exports.main)].find((f) => f && fs.existsSync(f));
-      if (!source) throw new Error('O vídeo da aula não foi encontrado.');
+      if (proj.hasAudio === false) {
+        await this.mark(folder, { state: 'skipped', step: 'sem-audio', message: 'A gravação não tem áudio.' });
+        say({ state: 'skipped' });
+        return;
+      }
+      // (looked up when used: the lesson may be renamed while this runs)
+      const sourceNow = () => {
+        const base = this.where(folder);
+        const abs = (p) => (p ? path.join(base, p) : null);
+        return [abs(proj.originals && proj.originals.main), abs(proj.exports && proj.exports.main)].find((f) => f && fs.existsSync(f));
+      };
+      if (!sourceNow()) throw new Error('O vídeo da aula não foi encontrado.');
       const found = await this.detect();
       if (!found.ok) throw new Error(`${found.message} Instale o faster-whisper (pip install faster-whisper) ou indique o Python em Configurações → Transcrição.`);
       await this.mark(folder, { state: 'running', step: 'audio', message: '' });
@@ -323,9 +361,20 @@ class Transcriber {
       const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'gravador-transcricao-'));
       try {
         const wav = path.join(tmp, 'audio.wav');
-        const a = await run(this.ffmpegPath(), ['-y', '-v', 'error', '-i', source, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav], {
+        const extract = (source) => run(this.ffmpegPath(), ['-y', '-v', 'error', '-i', source, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav], {
           low: true, onSpawn: (p) => { cur.proc = p; },
         });
+        let source = sourceNow();
+        let a = await extract(source);
+        if (a.code !== 0 && !cur.stopped) {
+          // renamed just as it started? give the rename a moment, then read it at its new place
+          await new Promise((r) => setTimeout(r, 1500));
+          const again = sourceNow();
+          if (again && again !== source) {
+            source = again;
+            a = await extract(source);
+          }
+        }
         if (cur.stopped) return;
         if (a.code !== 0) throw new Error(`Não foi possível ler o áudio da aula. ${lastLine(a.err)}`);
         const json = path.join(tmp, 'transcricao.json');
@@ -358,7 +407,7 @@ class Transcriber {
           throw new Error(`O Whisper não conseguiu transcrever. ${lastLine(r.err) || lastLine(r.out)}`.slice(0, 400));
         }
         const data = JSON.parse(await fsp.readFile(json, 'utf8'));
-        await fsp.writeFile(transcriptFile, toParagraphs(data.segments || []), 'utf8');
+        await fsp.writeFile(transcriptPath(), toParagraphs(data.segments || []), 'utf8');
         await this.mark(folder, { state: 'running', step: 'textos', file: TRANSCRIPT_FILE, device: data.device, model: data.model });
       } finally {
         await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
@@ -369,14 +418,14 @@ class Transcriber {
     const { apiKey, aiModel } = this.getConfig();
     if (!apiKey) {
       await this.mark(folder, { state: 'done', step: 'sem-textos', message: 'Transcrição pronta. Para os títulos e a descrição, cadastre a chave da OpenAI em Configurações.' });
-      say({ state: 'done', texts: false, file: transcriptFile });
+      say({ state: 'done', texts: false, file: transcriptPath() });
       return;
     }
     say({ state: 'running', step: 'textos', pct: 1 });
-    const transcript = await fsp.readFile(transcriptFile, 'utf8');
+    const transcript = await fsp.readFile(transcriptPath(), 'utf8');
     if (transcript.trim().length < 40) {
       await this.mark(folder, { state: 'done', step: 'sem-textos', message: 'A transcrição ficou curta demais para escrever títulos.' });
-      say({ state: 'done', texts: false, file: transcriptFile });
+      say({ state: 'done', texts: false, file: transcriptPath() });
       return;
     }
     let t;
@@ -385,11 +434,11 @@ class Transcriber {
     } catch (err) {
       // The transcript is kept; only the texts are missing.
       await this.mark(folder, { state: 'error', step: 'textos', message: err.message });
-      say({ state: 'error', message: err.message, file: transcriptFile });
+      say({ state: 'error', message: err.message, file: transcriptPath() });
       return;
     }
     if (cur.stopped) return;
-    const textsFile = path.join(folder, TEXTS_FILE);
+    const textsFile = path.join(this.where(folder), TEXTS_FILE);
     const body = [
       'Títulos',
       ...t.titulos.map((x, i) => `${i + 1}. ${x}`),
@@ -403,7 +452,7 @@ class Transcriber {
     ].join('\n');
     await fsp.writeFile(textsFile, body, 'utf8');
     await this.mark(folder, { state: 'done', step: 'pronto', textsFile: TEXTS_FILE, aiModel: aiModel || 'gpt-5-mini', message: '' });
-    say({ state: 'done', texts: true, file: transcriptFile, textsFile });
+    say({ state: 'done', texts: true, file: transcriptPath(), textsFile });
   }
 }
 

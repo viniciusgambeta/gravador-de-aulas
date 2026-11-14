@@ -93,6 +93,7 @@ contextBridge.exposeInMainWorld('api', {
     recordingEnded: () => ipcRenderer.invoke('ui:recordingEnded'),
     finalized: () => ipcRenderer.invoke('ui:finalized'),
     onHotkey: on('hotkey'),
+    focus: () => ipcRenderer.invoke('ui:focus'),
     onBarAction: on('bar:action'),
   },
 

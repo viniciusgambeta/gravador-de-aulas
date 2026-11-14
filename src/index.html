@@ -736,6 +736,24 @@
   </div>
 
   <!-- ============================================================ confirm -->
+  <div class="backdrop" id="name-modal" hidden>
+    <div class="modal modal-confirm" role="dialog" aria-labelledby="name-title">
+      <div class="confirm-body">
+        <h3 id="name-title">Nome da aula</h3>
+        <p>Vai no nome da pasta (com a data), no nome do vídeo e na aula enviada à Comunidade MDE.</p>
+        <input type="text" id="name-input" class="text-input name-input" maxlength="100" placeholder="Ex.: Instalando o Grok no Windows" autocomplete="off" />
+        <small class="name-hint" id="name-hint" hidden>Escreva o nome da aula para começar.</small>
+      </div>
+      <footer class="modal-foot">
+        <span></span>
+        <div class="foot-actions">
+          <button class="btn" id="name-cancel">Cancelar</button>
+          <button class="btn primary" id="name-ok">Gravar</button>
+        </div>
+      </footer>
+    </div>
+  </div>
+
   <div class="backdrop" id="confirm-modal" hidden>
     <div class="modal modal-confirm" role="alertdialog" aria-labelledby="confirm-title">
       <div class="confirm-body"><h3 id="confirm-title"></h3><p id="confirm-text"></p></div>

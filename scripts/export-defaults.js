@@ -17,6 +17,7 @@ const prefs = { ...(src.prefs || {}) };
 delete prefs.outDir; // each person uses their own Videos folder
 delete prefs.syncByCamera; // measured per camera on each PC
 delete prefs.pythonPath; // where Python is, on this PC
+delete prefs.lastLessonName; // personal
 for (const [key, slot] of Object.entries(SLOT)) {
   const it = prefs[key];
   if (!it || !it.path || !fs.existsSync(it.path)) { prefs[key] = null; continue; }

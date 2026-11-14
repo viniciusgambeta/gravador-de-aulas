@@ -1185,3 +1185,7 @@ body.in-gallery .title-actions .divider { display: none; }
 /* transcription running in the background */
 .tr-pill { border-color: rgba(62, 224, 143, .45); background: rgba(62, 224, 143, .12); }
 .gal-badge.tr { background: rgba(62, 224, 143, .18); color: #9ff0c4; }
+
+/* the lesson's name, asked before recording */
+.name-input { width: 100%; margin-top: 14px; height: 42px; font-size: 15px; }
+.name-hint { display: block; margin-top: 8px; color: #ff8a9a; font-size: 12.5px; }

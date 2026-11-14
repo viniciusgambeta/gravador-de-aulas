@@ -247,6 +247,23 @@ function syncShortcuts() {
 
 let rec = null; // { tempPath, finalPath, stream, writing }
 
+// "2026-11-14 12h01": the date part of a lesson's folder ("<name> - <date>").
+function stampOf(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}h${p(d.getMinutes())}`;
+}
+
+// The date part a lesson's folder keeps when the lesson is renamed.
+function folderStamp(folder, proj) {
+  const name = path.basename(folder);
+  const now = /\s-\s(\d{4}-\d{2}-\d{2} \d{2}h\d{2}(?: \(\d+\))?)$/.exec(name);
+  if (now) return now[1];
+  const old = /^Aula (\d{4}-\d{2}-\d{2}) (\d{2})h(\d{2})m/.exec(name); // folders made before names were asked
+  if (old) return `${old[1]} ${old[2]}h${old[3]}`;
+  const d = new Date(proj && proj.createdAt);
+  return Number.isNaN(d.getTime()) ? '' : stampOf(d);
+}
+
 function timestampName() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, '0');
@@ -700,11 +717,24 @@ async function readProject(folder) {
   }
 }
 
+// One write at a time per lesson: the editor, the export, the MDE upload and
+// the transcription all update projeto.json, and two read-then-write at once
+// lost one of them (a rename came back to the old name).
+const projectWrites = new Map();
 async function writeProject(folder, patch) {
-  const cur = (await readProject(folder)) || {};
-  const next = { ...cur, ...patch };
-  await fsp.writeFile(path.join(folder, 'projeto.json'), JSON.stringify(next, null, 2));
-  return next;
+  const prev = projectWrites.get(folder) || Promise.resolve();
+  const run = prev.catch(() => {}).then(async () => {
+    const cur = (await readProject(folder)) || {};
+    const next = { ...cur, ...patch };
+    await fsp.writeFile(path.join(folder, 'projeto.json'), JSON.stringify(next, null, 2));
+    return next;
+  });
+  projectWrites.set(folder, run);
+  try {
+    return await run;
+  } finally {
+    if (projectWrites.get(folder) === run) projectWrites.delete(folder);
+  }
 }
 
 // Replace `target` with the freshly exported `partial` (the old one goes to the Recycle Bin).
@@ -1294,7 +1324,9 @@ async function renameItem(item, title) {
   }
   const proj = (await readProject(item.folder)) || {};
   const parent = path.dirname(item.folder);
-  const newFolder = path.join(parent, clean);
+  // the folder keeps its date: "<new name> - 2026-11-14 12h01"
+  const stamp = folderStamp(item.folder, proj);
+  const newFolder = path.join(parent, stamp ? `${clean} - ${stamp}` : clean);
   if (newFolder !== item.folder && fs.existsSync(newFolder)) throw new Error('Já existe uma aula com esse nome.');
   // Rename the exported files to match the new title.
   const exportsRel = { ...(proj.exports || {}) };
@@ -1307,7 +1339,20 @@ async function renameItem(item, title) {
     exportsRel[key] = nextRel;
   }
   await writeProject(item.folder, { title: clean, exports: proj.exports ? exportsRel : proj.exports });
-  if (newFolder !== item.folder) await fsp.rename(item.folder, newFolder);
+  if (newFolder !== item.folder) {
+    await projectWrites.get(item.folder)?.catch(() => {});
+    // a file being read for a moment (the transcription reading the audio) can hold the folder: try again
+    for (let i = 0; ; i++) {
+      try {
+        await fsp.rename(item.folder, newFolder);
+        break;
+      } catch (err) {
+        if (i >= 5 || !['EBUSY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    }
+    transcriber.moved(item.folder, newFolder);
+  }
   return galleryItemFromFolder(newFolder);
 }
 
@@ -1756,13 +1801,18 @@ function registerIpc() {
   ipcMain.handle('shell:openPath', (_e, p) => shell.openPath(p));
 
   // --- recording file lifecycle
-  ipcMain.handle('rec:prepare', async (_e, { outDir, ext, tracks = [] }) => {
+  ipcMain.handle('rec:prepare', async (_e, { outDir, ext, tracks = [], title = '' }) => {
     const dir = outDir || defaultOutDir();
     await fsp.mkdir(dir, { recursive: true });
-    let base = timestampName();
+    // The lesson's name (asked before recording) and the date name the folder;
+    // the name alone names the video and the lesson in the MDE.
+    const name = safeName(title) || '';
+    const stamp = stampOf();
+    const first = name ? `${name} - ${stamp}` : timestampName();
+    let base = first;
     let i = 2;
     while (fs.existsSync(path.join(dir, base))) {
-      base = `${timestampName()} (${i})`;
+      base = `${first} (${i})`;
       i += 1;
     }
     // Every recording gets its own folder; the raw takes live in "originais"
@@ -1786,7 +1836,7 @@ function registerIpc() {
       ws.on('error', (err) => sendMain('rec:error', err.message));
       streams[key] = { tempPath, path: path.join(originalsDir, `${name}.mp4`), ws };
     }
-    rec = { folder, originalsDir, base, streams };
+    rec = { folder, originalsDir, base, title: name || base, streams };
     return { folder, base, freeGB };
   });
 
@@ -1813,7 +1863,7 @@ function registerIpc() {
   // "originals" the editor works on. Nothing is re-encoded, so it is quick.
   ipcMain.handle('rec:finish', async (_e, { mime, meta = {} }) => {
     if (!rec) throw new Error('Nenhuma gravação ativa.');
-    const { streams, folder, base } = rec;
+    const { streams, folder, title } = rec;
     rec = null;
     const isH264 = /avc1|h264/i.test(mime);
     const isAac = /mp4a/i.test(mime);
@@ -1845,7 +1895,7 @@ function registerIpc() {
     const rel = (f) => (f ? path.relative(folder, f) : null);
     await writeProject(folder, {
       version: 1,
-      title: base,
+      title,
       createdAt: new Date().toISOString(),
       orientation: meta.orientation || 'h',
       width: meta.width || info.width,
@@ -1870,15 +1920,15 @@ function registerIpc() {
     const stat = await fsp.stat(done.main);
     return {
       folder,
-      title: base,
+      title,
       path: done.main,
       url: pathToFileURL(done.main).href,
       size: stat.size,
       duration: info.duration,
       hasAudio: info.hasAudio,
-      finalPath: path.join(folder, `${base}.mp4`),
+      finalPath: path.join(folder, `${title}.mp4`),
       tracks: ['camera', 'screen'].filter((k) => done[k]).map((k) => ({
-        key: k, source: done[k], output: path.join(folder, `${base} - ${TRACK_LABEL[k]}.mp4`),
+        key: k, source: done[k], output: path.join(folder, `${title} - ${TRACK_LABEL[k]}.mp4`),
       })),
       preview: done.preview || null,
       zoomSource: done.zoomsrc || done.screen || null,
@@ -2029,6 +2079,15 @@ function registerIpc() {
 
   ipcMain.handle('ui:recordingStarted', async (_e, payload) => {
     await showBar('bar', payload);
+    return true;
+  });
+
+  // The record shortcut can come from another program: the studio comes forward to ask the lesson's name.
+  ipcMain.handle('ui:focus', () => {
+    if (!mainWin || mainWin.isDestroyed()) return false;
+    if (mainWin.isMinimized()) mainWin.restore();
+    mainWin.show();
+    mainWin.focus();
     return true;
   });
 

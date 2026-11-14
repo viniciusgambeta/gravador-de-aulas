@@ -1972,6 +1972,49 @@ function bindModals() {
   });
 }
 
+// Asked before every recording: names the folder (with the date), the video
+// and the lesson in the MDE. Starts with the last name, selected (a "part 2" is
+// one keystroke away; typing replaces it). Resolves null when cancelled.
+function askLessonName() {
+  return new Promise((resolve) => {
+    const m = $('#name-modal');
+    const input = $('#name-input');
+    const hint = $('#name-hint');
+    input.value = prefs.lastLessonName || '';
+    hint.hidden = true;
+    m.hidden = false;
+    input.focus();
+    input.select();
+    const ok = () => {
+      const name = input.value.replace(/\s+/g, ' ').trim();
+      if (!name) {
+        hint.hidden = false;
+        input.focus();
+        return;
+      }
+      done(name);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(null); }
+      else if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); ok(); }
+    };
+    function done(value) {
+      m.hidden = true;
+      $('#name-ok').onclick = null;
+      $('#name-cancel').onclick = null;
+      m.onclick = null;
+      input.oninput = null;
+      document.removeEventListener('keydown', onKey, true);
+      resolve(value);
+    }
+    input.oninput = () => { hint.hidden = true; };
+    $('#name-ok').onclick = ok;
+    $('#name-cancel').onclick = () => done(null);
+    m.onclick = (e) => { if (e.target === m) done(null); };
+    document.addEventListener('keydown', onKey, true);
+  });
+}
+
 function confirmBox({ title, text, ok = 'OK', cancel = 'Cancelar', danger = false }) {
   return new Promise((resolve) => {
     const m = $('#confirm-modal');
@@ -2240,7 +2283,7 @@ function makeRecorder(key, stream, mime) {
 }
 
 async function startRecording() {
-  if (R.state !== 'idle') return;
+  if (R.state !== 'idle' || R.askingName) return;
   if (busyElsewhere()) {
     toast('Termine a edição ou a exportação antes de gravar de novo.');
     return;
@@ -2259,6 +2302,16 @@ async function startRecording() {
     toast('Este computador não suporta gravação de vídeo.', 'error');
     return;
   }
+  // The lesson's name first (the shortcut may come from another program).
+  closeModals();
+  closeLayoutMenu();
+  api.ui.focus();
+  R.askingName = true;
+  const title = await askLessonName().finally(() => { R.askingName = false; });
+  if (title == null || R.state !== 'idle') return;
+  R.title = title;
+  prefs.lastLessonName = title;
+  persist();
   closeModals();
   closeLayoutMenu();
   if (view !== 'studio') setView('studio');
@@ -2275,7 +2328,7 @@ async function startRecording() {
     ? ['zoomsrc'] : [];
   try {
     const preview = 'MediaStreamTrackGenerator' in window ? ['preview'] : [];
-    R.file = await api.rec.prepare({ outDir: prefs.outDir, ext, tracks: [...tracks, ...zoomSrc, ...preview] });
+    R.file = await api.rec.prepare({ outDir: prefs.outDir, ext, tracks: [...tracks, ...zoomSrc, ...preview], title: R.title });
   } catch (err) {
     R.state = 'idle';
     setRecUI();
