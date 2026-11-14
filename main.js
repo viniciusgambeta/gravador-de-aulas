@@ -825,116 +825,132 @@ async function runExport(job) {
     const n = segs.length;
 
     // ---- video
-    const vInputs = ['-i', job.source];
-    // Zooms (only the screen part of the picture, eased in and out) and then
-    // blurred boxes (passwords, keys), burned in before the cuts: their times
-    // are source times, counted in frames like the cuts.
-    const zoomFile = job.zoomSource && fs.existsSync(job.zoomSource) ? job.zoomSource : null;
-    const zooms = (job.zooms || []).filter((z) => z && z.b > z.a && z.rw >= 16 && z.rh >= 16 && (z.from !== 'screen' || zoomFile));
-    const blurs = (job.blurs || []).filter((b) => b && b.b > b.a && b.w > 0 && b.h > 0);
-    let vGraph;
-    if (zooms.length || blurs.length) {
-      const fromMain = zooms.filter((z) => z.from !== 'screen');
-      vGraph = [`[0:v]fps=${fps},${FIT},format=yuv420p${fromMain.length ? `,split=${1 + fromMain.length}` : ''}[zm0]${zooms.map((z, k) => (z.from !== 'screen' ? `[zc${k}]` : '')).join('')}`];
-      for (const [k, z] of zooms.entries()) {
-        const f0 = Math.max(0, Math.round((z.a + vOff) * fps));
-        const N = Math.max(2, Math.round((z.b - z.a) * fps));
-        const R = Math.max(1, Math.round(Math.min(0.5, (z.b - z.a) / 3) * fps));
-        // eased 0..1..0: smoothstep of the ramp in and out
-        const P = `clip(min(in/${R},(${N - 1}-in)/${R}),0,1)`;
-        const E = `(${P}*${P}*(3-2*${P}))`;
-        const inputs = () => vInputs.filter((x) => x === '-i').length;
-        const loopImage = async (name, data) => {
-          const file = path.join(tmp, `zoom${k}-${name}.png`);
-          await fsp.writeFile(file, Buffer.from(data));
-          vInputs.push('-loop', '1', '-framerate', String(fps), '-t', (N / fps + 0.1).toFixed(3), '-i', file);
-          return inputs() - 1;
-        };
-        // what is zoomed: the screen recording (its stretch only) or the picture
-        let source;
-        if (z.from === 'screen') {
-          vInputs.push('-ss', Math.max(0, z.a + vOff).toFixed(3), '-t', (N / fps + 0.5).toFixed(3), '-i', zoomFile);
-          source = `[${inputs() - 1}:v]fps=${fps},setpts=PTS-STARTPTS,trim=end_frame=${N},setpts=PTS-STARTPTS,${z.pre}`;
-        } else {
-          source = `[zc${k}]trim=start_frame=${f0}:end_frame=${f0 + N},setpts=PTS-STARTPTS,${z.pre}`;
-        }
-        const mi = z.mask ? await loopImage('mask', z.mask) : -1;
-        const si = z.shadow ? await loopImage('shadow', z.shadow) : -1;
-        const shift = `setpts=PTS-STARTPTS+${f0}/(${fps}*TB)`;
-        // the visible window eases from the whole screen to the zoomed area and back
-        vGraph.push(`${source},zoompan=z='1/(1+(${z.ratio.toFixed(5)}-1)*${E})':x='${z.zx.toFixed(2)}*${E}':y='${z.zy.toFixed(2)}*${E}':d=1:s=${z.rw}x${z.rh}:fps=${fps},format=yuva420p[zz${k}]`);
-        if (mi >= 0) {
-          vGraph.push(`[${mi}:v]format=gray,trim=end_frame=${N},setpts=PTS-STARTPTS[zk${k}]`);
-          vGraph.push(`[zz${k}][zk${k}]alphamerge,${shift}[za${k}]`);
-        } else {
-          vGraph.push(`[zz${k}]${shift}[za${k}]`);
-        }
-        if (si >= 0) {
-          vGraph.push(`[zm${k}][za${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zo${k}]`);
-          vGraph.push(`[${si}:v]format=rgba,trim=end_frame=${N},${shift}[zs${k}]`);
-          vGraph.push(`[zo${k}][zs${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zm${k + 1}]`);
-        } else {
-          vGraph.push(`[zm${k}][za${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zm${k + 1}]`);
-        }
-      }
-      // the blurs hide what is shown: zoomed in or not
-      vGraph.push(`[zm${zooms.length}]${blurs.length ? `split=${1 + blurs.length}` : 'null'}[bl0]${blurs.map((_, k) => `[bc${k}]`).join('')}`);
-      const px = (v, size) => Math.round((Math.min(1, Math.max(0, v)) * size) / 2) * 2;
-      blurs.forEach((b, k) => {
-        const bx = Math.min(W - 2, px(b.x, W));
-        const by = Math.min(H - 2, px(b.y, H));
-        const bw = Math.max(2, Math.min(W - bx, px(b.w, W)));
-        const bh = Math.max(2, Math.min(H - by, px(b.h, H)));
-        const f0 = Math.max(0, Math.round((b.a + vOff) * fps));
-        const f1 = Math.max(f0, Math.round((b.b + vOff) * fps) - 1);
-        // strong enough that no letter can be made out
-        const sigma = Math.max(10, Math.min(60, Math.round(Math.min(bw, bh) / 3)));
-        vGraph.push(`[bc${k}]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}:steps=3[bg${k}]`);
-        vGraph.push(`[bl${k}][bg${k}]overlay=${bx}:${by}:enable='between(n,${f0},${f1})'[bl${k + 1}]`);
-      });
-      vGraph.push(`[bl${blurs.length}]${n > 1 ? `split=${n}` : 'null'}${segs.map((_, i) => `[v${i}]`).join('')}`);
-    } else {
-      vGraph = [`[0:v]fps=${fps}${n > 1 ? `,split=${n}` : ''}${segs.map((_, i) => `[v${i}]`).join('')}`];
-    }
-    // Cut by frame number: after fps=, frame k is the picture at k/fps. (Times
-    // with a half-frame margin were rounded either way and could shift a piece
-    // by one frame.)
-    const firstFrame = (it) => Math.max(0, Math.round((it.a + vOff) * fps));
-    segs.forEach((it, i) => {
-      const f0 = firstFrame(it);
-      vGraph.push(`[v${i}]trim=start_frame=${f0}:end_frame=${f0 + frames(it.b - it.a)},setpts=PTS-STARTPTS,${FIT},format=yuv420p[sv${i}]`);
-    });
-    const vOrder = [];
-    let vNext = vInputs.filter((x) => x === '-i').length;
-    if (intro) {
-      const c = clipInputs(vInputs, intro, fps, intro.duration, vNext);
-      vNext = c.next;
-      vGraph.push(clipV(c.v, introD, '[iv]'));
-      vOrder.push('[iv]');
-    }
-    if (nTrans) {
-      const c = clipInputs(vInputs, trans, fps, transDur, vNext);
-      vNext = c.next;
-      vGraph.push(clipV(c.v, transD, nTrans > 1 ? `,split=${nTrans}${Array.from({ length: nTrans }, (_, j) => `[tv${j}]`).join('')}` : '[tv0]'));
-    }
-    {
-      let si = 0;
-      let ti = 0;
-      for (const it of seq) vOrder.push(it.t === 's' ? `[sv${si++}]` : `[tv${ti++}]`);
-    }
-    vGraph.push(`${vOrder.join('')}concat=n=${vOrder.length}:v=1:a=0[v]`);
-    const fv = path.join(tmp, 'video.txt');
-    await fsp.writeFile(fv, vGraph.join(';\n'));
     const vFile = path.join(tmp, 'video.mp4');
-    send('video', 0);
-    const videoJob = ffmpegRun([
-      '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
-      ...vInputs,
-      '-filter_complex_script', fv,
-      '-map', '[v]', '-an',
-      ...videoArgs('slow', crf),
-      vFile,
-    ], { total, onProgress: (pct) => send('video', pct) });
+    const encodeVideo = async (withZooms) => {
+      const vInputs = ['-i', job.source];
+      // Zooms (only the screen part of the picture, eased in and out) and then
+      // blurred boxes (passwords, keys), burned in before the cuts: their times
+      // are source times, counted in frames like the cuts.
+      const zoomFile = job.zoomSource && fs.existsSync(job.zoomSource) ? job.zoomSource : null;
+      const zooms = !withZooms ? [] : (job.zooms || []).filter((z) => z && z.b > z.a && z.rw >= 16 && z.rh >= 16 && (z.from !== 'screen' || zoomFile));
+      const blurs = (job.blurs || []).filter((b) => b && b.b > b.a && b.w > 0 && b.h > 0);
+      let vGraph;
+      if (zooms.length || blurs.length) {
+        const fromMain = zooms.filter((z) => z.from !== 'screen');
+        vGraph = [`[0:v]fps=${fps},${FIT},format=yuv420p${fromMain.length ? `,split=${1 + fromMain.length}` : ''}[zm0]${zooms.map((z, k) => (z.from !== 'screen' ? `[zc${k}]` : '')).join('')}`];
+        for (const [k, z] of zooms.entries()) {
+          const f0 = Math.max(0, Math.round((z.a + vOff) * fps));
+          const N = Math.max(2, Math.round((z.b - z.a) * fps));
+          const R = Math.max(1, Math.round(Math.min(0.5, (z.b - z.a) / 3) * fps));
+          // eased 0..1..0: smoothstep of the ramp in and out
+          const P = `clip(min(in/${R},(${N - 1}-in)/${R}),0,1)`;
+          const E = `(${P}*${P}*(3-2*${P}))`;
+          const inputs = () => vInputs.filter((x) => x === '-i').length;
+          const loopImage = async (name, data) => {
+            const file = path.join(tmp, `zoom${k}-${name}.png`);
+            await fsp.writeFile(file, Buffer.from(data));
+            vInputs.push('-loop', '1', '-framerate', String(fps), '-t', (N / fps + 0.1).toFixed(3), '-i', file);
+            return inputs() - 1;
+          };
+          // what is zoomed: the screen recording (its stretch only) or the picture
+          let source;
+          if (z.from === 'screen') {
+            vInputs.push('-ss', Math.max(0, z.a + vOff).toFixed(3), '-t', (N / fps + 0.5).toFixed(3), '-i', zoomFile);
+            source = `[${inputs() - 1}:v]fps=${fps},setpts=PTS-STARTPTS,trim=end_frame=${N},setpts=PTS-STARTPTS,${z.pre}`;
+          } else {
+            source = `[zc${k}]trim=start_frame=${f0}:end_frame=${f0 + N},setpts=PTS-STARTPTS,${z.pre}`;
+          }
+          const mi = z.mask ? await loopImage('mask', z.mask) : -1;
+          const si = z.shadow ? await loopImage('shadow', z.shadow) : -1;
+          const shift = `setpts=PTS-STARTPTS+${f0}/(${fps}*TB)`;
+          // the visible window eases from the whole screen to the zoomed area and back
+          const zx = Number.isFinite(z.zxf) ? `iw*${z.zxf.toFixed(6)}` : (z.zx || 0).toFixed(2);
+          const zy = Number.isFinite(z.zyf) ? `ih*${z.zyf.toFixed(6)}` : (z.zy || 0).toFixed(2);
+          vGraph.push(`${source},zoompan=z='1/(1+(${z.ratio.toFixed(5)}-1)*${E})':x='${zx}*${E}':y='${zy}*${E}':d=1:s=${z.rw}x${z.rh}:fps=${fps},format=yuva420p[zz${k}]`);
+          if (mi >= 0) {
+            vGraph.push(`[${mi}:v]format=gray,trim=end_frame=${N},setpts=PTS-STARTPTS[zk${k}]`);
+            vGraph.push(`[zz${k}][zk${k}]alphamerge,${shift}[za${k}]`);
+          } else {
+            vGraph.push(`[zz${k}]${shift}[za${k}]`);
+          }
+          if (si >= 0) {
+            vGraph.push(`[zm${k}][za${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zo${k}]`);
+            vGraph.push(`[${si}:v]format=rgba,trim=end_frame=${N},${shift}[zs${k}]`);
+            vGraph.push(`[zo${k}][zs${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zm${k + 1}]`);
+          } else {
+            vGraph.push(`[zm${k}][za${k}]overlay=${z.rx}:${z.ry}:eof_action=pass[zm${k + 1}]`);
+          }
+        }
+        // the blurs hide what is shown: zoomed in or not
+        vGraph.push(`[zm${zooms.length}]${blurs.length ? `split=${1 + blurs.length}` : 'null'}[bl0]${blurs.map((_, k) => `[bc${k}]`).join('')}`);
+        const px = (v, size) => Math.round((Math.min(1, Math.max(0, v)) * size) / 2) * 2;
+        blurs.forEach((b, k) => {
+          const bx = Math.min(W - 2, px(b.x, W));
+          const by = Math.min(H - 2, px(b.y, H));
+          const bw = Math.max(2, Math.min(W - bx, px(b.w, W)));
+          const bh = Math.max(2, Math.min(H - by, px(b.h, H)));
+          const f0 = Math.max(0, Math.round((b.a + vOff) * fps));
+          const f1 = Math.max(f0, Math.round((b.b + vOff) * fps) - 1);
+          // strong enough that no letter can be made out
+          const sigma = Math.max(10, Math.min(60, Math.round(Math.min(bw, bh) / 3)));
+          vGraph.push(`[bc${k}]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}:steps=3[bg${k}]`);
+          vGraph.push(`[bl${k}][bg${k}]overlay=${bx}:${by}:enable='between(n,${f0},${f1})'[bl${k + 1}]`);
+        });
+        vGraph.push(`[bl${blurs.length}]${n > 1 ? `split=${n}` : 'null'}${segs.map((_, i) => `[v${i}]`).join('')}`);
+      } else {
+        vGraph = [`[0:v]fps=${fps}${n > 1 ? `,split=${n}` : ''}${segs.map((_, i) => `[v${i}]`).join('')}`];
+      }
+      // Cut by frame number: after fps=, frame k is the picture at k/fps. (Times
+      // with a half-frame margin were rounded either way and could shift a piece
+      // by one frame.)
+      const firstFrame = (it) => Math.max(0, Math.round((it.a + vOff) * fps));
+      segs.forEach((it, i) => {
+        const f0 = firstFrame(it);
+        vGraph.push(`[v${i}]trim=start_frame=${f0}:end_frame=${f0 + frames(it.b - it.a)},setpts=PTS-STARTPTS,${FIT},format=yuv420p[sv${i}]`);
+      });
+      const vOrder = [];
+      let vNext = vInputs.filter((x) => x === '-i').length;
+      if (intro) {
+        const c = clipInputs(vInputs, intro, fps, intro.duration, vNext);
+        vNext = c.next;
+        vGraph.push(clipV(c.v, introD, '[iv]'));
+        vOrder.push('[iv]');
+      }
+      if (nTrans) {
+        const c = clipInputs(vInputs, trans, fps, transDur, vNext);
+        vNext = c.next;
+        vGraph.push(clipV(c.v, transD, nTrans > 1 ? `,split=${nTrans}${Array.from({ length: nTrans }, (_, j) => `[tv${j}]`).join('')}` : '[tv0]'));
+      }
+      {
+        let si = 0;
+        let ti = 0;
+        for (const it of seq) vOrder.push(it.t === 's' ? `[sv${si++}]` : `[tv${ti++}]`);
+      }
+      vGraph.push(`${vOrder.join('')}concat=n=${vOrder.length}:v=1:a=0[v]`);
+      const fv = path.join(tmp, withZooms ? 'video.txt' : 'video-sem-zoom.txt');
+      await fsp.writeFile(fv, vGraph.join(';\n'));
+      send('video', 0);
+      return ffmpegRun([
+        '-hide_banner', '-nostats', '-y', '-progress', 'pipe:1',
+        ...vInputs,
+        '-filter_complex_script', fv,
+        '-map', '[v]', '-an',
+        ...videoArgs('slow', crf),
+        vFile,
+      ], { total, onProgress: (pct) => send('video', pct) });
+    };
+    // A zoom that cannot be made must not cost the whole lesson: the video is
+    // made again without the zooms, and the user is told.
+    let warning = '';
+    const videoJob = (async () => {
+      try {
+        return await encodeVideo(true);
+      } catch (err) {
+        if (exportCancelled || !(job.zooms || []).length) throw err;
+        warning = 'Os zooms não puderam ser aplicados e o vídeo foi exportado sem eles. Os ajustes continuam salvos no editor.';
+        return encodeVideo(false);
+      }
+    })();
 
     // ---- audio: loudness of the lesson (as recorded, then after the compressor), then the encode
     const aFile = path.join(tmp, 'audio.m4a');
@@ -1041,7 +1057,7 @@ async function runExport(job) {
 
     // ---- put the files in place
     await swapIn(partial, outPath);
-    const result = { path: outPath, url: pathToFileURL(outPath).href, size: (await fsp.stat(outPath)).size, duration: total, tracks: [] };
+    const result = { path: outPath, url: pathToFileURL(outPath).href, size: (await fsp.stat(outPath)).size, duration: total, tracks: [], warning };
     for (const t of trackOut) {
       await swapIn(t.partial, t.output);
       result.tracks.push({ key: t.key, path: t.output, size: (await fsp.stat(t.output)).size });

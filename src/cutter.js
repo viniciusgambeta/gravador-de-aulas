@@ -2455,25 +2455,32 @@ export class Cutter {
       const region = { x: rx, y: ry, w: rw, h: rh };
       const v = this.zoomView(z, region);
       const item = { id: z.id, a: z.a, b: end, cx: z.cx, cy: z.cy, z: z.z, rx, ry, rw, rh, ratio: v.w / rw, from: mode === 'screen' ? 'screen' : 'main' };
+      // Crops are given as fractions of the frame they cut, and kept inside
+      // it: a rounding (or a recording of another size) can never ask for
+      // more pixels than there are. (Asking for 1018 rows of a 1016-row
+      // picture stopped a whole export.)
+      const fr = (v) => clamp(v, 0, 1).toFixed(6);
+      const cropOf = (x, y, w, h) => `crop=w='min(iw,max(2,trunc(iw*${fr(w)}/2)*2))':h='min(ih,max(2,trunc(ih*${fr(h)}/2)*2))'`
+        + `:x='min(iw-ow,trunc(iw*${fr(x)}/2)*2)':y='min(ih-oh,trunc(ih*${fr(y)}/2)*2)'`;
       if (mode === 'screen') {
         // the screen recording, cut and turned like the layer, then the
         // part of it behind the screen's rectangle
         const s = st.src;
         const f = this.screenFraming(s);
+        const sel = s.crop || { x: 0, y: 0, w: 1, h: 1 };
         const turn = { 90: 'transpose=1,', 180: 'transpose=1,transpose=1,', 270: 'transpose=2,' }[s.turn] || '';
-        const cw = even(rw * f.q);
-        const ch = even(rh * f.q);
-        const cx = clamp(even(f.sx + (rx - s.lx) * f.q), 0, Math.max(0, f.sw - cw));
-        const cy = clamp(even(f.sy + (ry - s.ly) * f.q), 0, Math.max(0, f.sh - ch));
-        item.pre = `crop=${f.ow}:${f.oh}:${f.ox}:${f.oy},${turn}${s.flip ? 'hflip,' : ''}crop=${cw}:${ch}:${cx}:${cy}`;
-        item.zx = (v.x - rx) * (cw / rw);
-        item.zy = (v.y - ry) * (ch / rh);
+        const fw = Math.min(1, (rw * f.q) / f.sw);
+        const fh = Math.min(1, (rh * f.q) / f.sh);
+        const fx = clamp((f.sx + (rx - s.lx) * f.q) / f.sw, 0, 1 - fw);
+        const fy = clamp((f.sy + (ry - s.ly) * f.q) / f.sh, 0, 1 - fh);
+        item.pre = `${cropOf(sel.x, sel.y, sel.w, sel.h)},${turn}${s.flip ? 'hflip,' : ''}${cropOf(fx, fy, fw, fh)}`;
         Object.assign(item, await this.zoomImages(st, region));
       } else {
-        item.pre = `crop=${rw}:${rh}:${rx}:${ry}`;
-        item.zx = v.x - rx;
-        item.zy = v.y - ry;
+        item.pre = cropOf(rx / this.W, ry / this.H, rw / this.W, rh / this.H);
       }
+      // where the zoomed area starts, as a fraction of what is zoomed
+      item.zxf = (v.x - rx) / rw;
+      item.zyf = (v.y - ry) / rh;
       out.push(item);
     }
     return out;

@@ -2461,6 +2461,7 @@ async function exportProject(project, { seq, removed, inserts, audioDelay, intro
     let mdeStarted = false;
     if (folder && prefs.mdeAuto && mdeInfo.hasKey) mdeStarted = !!(await sendToMde(folder, res.path, lessonTitle || project.title));
     const lesson = { folder, title: lessonTitle || project.title, mdeStarted };
+    if (res.warning) toast(res.warning, 'error', 15000);
     if (!document.hasFocus()) {
       try { new Notification('Vídeo exportado', { body: lesson.title || '', silent: true }).onclick = () => window.focus(); } catch { /* notifications off */ }
     }
