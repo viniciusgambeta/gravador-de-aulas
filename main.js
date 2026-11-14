@@ -223,6 +223,7 @@ const SHORTCUTS = [
   ['Alt+Shift+P', 'pause'],
   ['Alt+Shift+M', 'mark'],
   ['Alt+Shift+Z', 'zoom'],
+  ['Alt+Shift+T', 'transition'],
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [`Alt+Shift+${n}`, `layout:${n - 1}`]),
 ];
 
@@ -1193,6 +1194,7 @@ async function galleryItemFromFolder(folder) {
       zoomSource: !fromOriginals ? null
         : exists(originalsAbs.zoomsrc) ? originalsAbs.zoomsrc : exists(originalsAbs.screen) ? originalsAbs.screen : null,
       markers: fromOriginals ? (proj.markers || []) : [],
+      transMarks: fromOriginals && !proj.transApplied ? (proj.transMarks || []) : [],
       // the exported file already has them burned in
       blurs: fromOriginals ? (proj.blurs || []) : [],
       zooms: fromOriginals ? (proj.zooms || []) : [],
@@ -1911,6 +1913,7 @@ function registerIpc() {
       exports: null,
       removed: [],
       markers: meta.markers || [],
+      transMarks: meta.transMarks || [], // transitions marked while recording (the editor puts them in)
       // zooms marked while recording, and which layout was on when (to zoom
       // only the screen part of the picture)
       zooms: meta.zooms || [],

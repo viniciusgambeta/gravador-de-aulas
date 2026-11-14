@@ -126,6 +126,8 @@ export class Cutter {
     this.trans = this.getTransition(project);
     this.audioDelay = Number.isFinite(project.audioDelay) ? project.audioDelay : this.getAudioDelay();
     this.markers = [...(project.markers || [])].sort((a, b) => a - b);
+    // transitions marked while recording, put in once the sound is read
+    this.transMarks = (project.transMarks || []).length ? [...project.transMarks] : null;
     this.blurs = (project.blurs || []).map((b) => ({ ...b }));
     this.blurSel = null;
     this.blurDrag = null;
@@ -302,10 +304,50 @@ export class Cutter {
       for (let i = 0; i < this.wave.length; i++) this.db[i] = 20 * Math.log10(Math.max(this.wave[i], 1e-7));
       this.levelsCache = null;
       this.waveState = 'ready';
+      this.placeTransMarks();
     } catch {
       this.waveState = 'none';
     }
+    if (this.waveState === 'none') this.placeTransMarks();
     this.renderAll();
+  }
+
+  // Transitions marked while recording ("Transição" / Alt+Shift+T) go in at
+  // the pause nearest each mark (within a second and a half), so none cuts a
+  // word; with no pause near, right at the mark. Done once per lesson.
+  placeTransMarks() {
+    const marks = this.transMarks;
+    if (!marks || !this.p) return;
+    this.transMarks = null;
+    const gaps = this.waveState === 'ready' ? this.silences(0.12) : [];
+    const half = 0.5 / this.fps;
+    const placed = [];
+    for (const t of marks) {
+      // the middle of the pause it was pressed in, or of the nearest one
+      let best = t;
+      let dist = 1.5;
+      for (const [s, e] of gaps) {
+        const d = t < s ? s - t : t > e ? t - e : 0;
+        if (d < dist || d === 0) {
+          dist = d;
+          best = (s + e) / 2;
+          if (d === 0) break;
+        }
+      }
+      const at = this.snap(clamp(best, 0.1, this.duration - 0.1));
+      if (![...this.inserts, ...placed].some((x) => Math.abs(x - at) < 0.5)) placed.push(at);
+    }
+    if (placed.length) {
+      this.inserts = [...this.inserts, ...placed].sort((x, y) => x - y);
+      this.buildSeq();
+      this.resize();
+      this.toast(this.trans
+        ? `${placed.length} ${placed.length === 1 ? 'transição marcada na gravação entrou' : 'transições marcadas na gravação entraram'} na linha do tempo.`
+        : `${placed.length} ${placed.length === 1 ? 'transição marcada' : 'transições marcadas'} na gravação: defina o vídeo de transição em Configurações para ${placed.length === 1 ? 'ela aparecer' : 'elas aparecerem'}.`,
+      this.trans ? 'ok' : 'info', 7000, this.trans ? undefined : { label: 'Configurar', onClick: () => this.onSetupTransition() });
+    }
+    if (this.p.folder) this.api.saveProject(this.p.folder, { inserts: this.inserts, transApplied: true }).catch(() => {});
+    this.p.transMarks = [];
   }
 
 
@@ -665,15 +707,27 @@ export class Cutter {
     return out;
   }
 
-  // Pauses to cut, keeping `pad` seconds of air next to the speech.
+  // Pauses to cut, keeping `pad` seconds of air next to the speech. A mistake
+  // mark or a transition inside a pause stays on the timeline: the pause is
+  // cut before and after it, and a sliver of it is kept around the mark.
   detectPauses(minPause, pad = 0.15) {
+    const KEEP = 0.12;
+    const points = [...this.markers, ...this.inserts].sort((x, y) => x - y);
     const out = [];
     for (const [s, e] of this.silences(minPause)) {
       const a = s <= 0.05 ? 0 : s + pad;
       const b = e >= this.duration - 0.05 ? this.duration : e - pad;
-      if (b - a >= 0.1) out.push([this.snap(a), this.snap(b)]);
+      if (b - a < 0.1) continue;
+      let start = a;
+      for (const p of points) {
+        if (p < a - KEEP || p > b + KEEP) continue;
+        if (p - KEEP - start >= 0.1) out.push([start, p - KEEP]);
+        start = Math.max(start, p + KEEP);
+      }
+      if (b - start >= 0.1) out.push([start, b]);
     }
-    return out.filter(([a, b]) => !this.removed.some(([x, y]) => a >= x && b <= y));
+    return out.map(([x, y]) => [this.snap(x), this.snap(y)])
+      .filter(([x, y]) => y - x >= 0.1 && !this.removed.some(([p, q]) => x >= p && y <= q));
   }
 
   openPausePop() {

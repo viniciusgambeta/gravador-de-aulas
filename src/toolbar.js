@@ -135,6 +135,14 @@ api.bar.onStatus((s) => {
     $('#b-zoom').hidden = !s.zoom;
     fitWindow();
   }
+  const nt = s.trans || 0;
+  if (String(nt || '') !== $('#trans-n').textContent) {
+    $('#trans-n').textContent = nt || '';
+    const b = $('#b-trans');
+    b.classList.add('flash');
+    setTimeout(() => b.classList.remove('flash'), 350);
+    fitWindow();
+  }
   const n = s.marks || 0;
   if (String(n || '') !== $('#mark-n').textContent) {
     $('#mark-n').textContent = n || '';
@@ -152,6 +160,7 @@ $('#layouts').addEventListener('click', (e) => {
 $('#b-pause').addEventListener('click', () => api.bar.action({ type: paused ? 'resume' : 'pause' }));
 $('#b-stop').addEventListener('click', () => api.bar.action({ type: 'stop' }));
 $('#b-mark').addEventListener('click', () => api.bar.action({ type: 'mark' }));
+$('#b-trans').addEventListener('click', () => api.bar.action({ type: 'transition' }));
 $('#b-zoom').addEventListener('click', () => api.bar.action({ type: 'zoom' }));
 $('#b-studio').addEventListener('click', () => api.bar.openStudio());
 $('#b-script').addEventListener('click', () => api.bar.script());

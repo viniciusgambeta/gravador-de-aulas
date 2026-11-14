@@ -113,11 +113,26 @@ function fit(s, max) {
 const SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['titulos', 'descricao', 'resumo'],
+  required: ['titulos', 'descricao', 'resumo', 'citados'],
   properties: {
     titulos: { type: 'array', items: { type: 'string' } },
     descricao: { type: 'string' },
     resumo: { type: 'string' },
+    // everything mentioned that the students may need a link to
+    citados: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['nome', 'tipo', 'detalhe', 'prometido'],
+        properties: {
+          nome: { type: 'string' },
+          tipo: { type: 'string', enum: ['ferramenta', 'site', 'material', 'prompt', 'outro'] },
+          detalhe: { type: 'string' },
+          prometido: { type: 'boolean' },
+        },
+      },
+    },
   },
 };
 
@@ -170,7 +185,14 @@ async function writeTexts({ apiKey, model, transcript, title }) {
     'Leia a transcrição da aula e escreva:',
     '- titulos: 10 ideias de título diferentes entre si, curtas e chamativas;',
     `- descricao: uma descrição da aula com no máximo ${DESC_MAX} caracteres, contando espaços;`,
-    `- resumo: um resumo de uma frase só, com no máximo ${SUMMARY_MAX} caracteres, contando espaços.`,
+    `- resumo: um resumo de uma frase só, com no máximo ${SUMMARY_MAX} caracteres, contando espaços;`,
+    '- citados: a lista de tudo o que foi mencionado e que o aluno pode precisar acessar: ferramentas e apps, sites e links, '
+      + 'materiais (arquivos, planilhas, templates, documentos, livros, cursos, comunidades), prompts e modelos de IA. '
+      + 'Inclua até o que foi citado de passagem, na ordem em que aparece. Para cada um: nome (como foi dito), '
+      + 'tipo (ferramenta, site, material, prompt ou outro), detalhe (para que serve ou o que foi dito sobre ele, em poucas palavras; '
+      + 'para um prompt, diga qual é e para que serve, sem o texto do prompt) e prometido (true quando a aula diz que vai deixar '
+      + 'disponível: link na descrição, material para baixar, prompt para copiar, etc.). Não invente nada que não foi dito; '
+      + 'se nada foi citado, a lista fica vazia.',
     '',
     title ? `Nome provisório da aula: ${title}` : '',
     'Transcrição:',
@@ -178,11 +200,23 @@ async function writeTexts({ apiKey, model, transcript, title }) {
   ].filter((l) => l !== '').join('\n');
   const messages = [{ role: 'system', content: SYSTEM }, { role: 'user', content: ask }];
   let r = await chat(apiKey, model, messages);
-  const tidy = (x) => ({
-    titulos: (Array.isArray(x.titulos) ? x.titulos : []).map(plain).filter(Boolean),
-    descricao: plain(x.descricao),
-    resumo: plain(x.resumo),
-  });
+  const tidy = (x) => {
+    const seen = new Set();
+    const citados = (Array.isArray(x.citados) ? x.citados : [])
+      .map((it) => ({
+        nome: plain(it && it.nome),
+        tipo: ['ferramenta', 'site', 'material', 'prompt'].includes(it && it.tipo) ? it.tipo : 'outro',
+        detalhe: plain(it && it.detalhe),
+        prometido: !!(it && it.prometido),
+      }))
+      .filter((it) => it.nome && !seen.has(it.nome.toLowerCase()) && seen.add(it.nome.toLowerCase()));
+    return {
+      titulos: (Array.isArray(x.titulos) ? x.titulos : []).map(plain).filter(Boolean),
+      descricao: plain(x.descricao),
+      resumo: plain(x.resumo),
+      citados,
+    };
+  };
   let t = tidy(r);
   // Over the limits (or short of titles)? Ask once more, then cut.
   if (t.titulos.length < 10 || t.descricao.length > DESC_MAX || t.resumo.length > SUMMARY_MAX) {
@@ -195,14 +229,19 @@ async function writeTexts({ apiKey, model, transcript, title }) {
     try {
       r = await chat(apiKey, model, [...messages, { role: 'assistant', content: JSON.stringify(r) }, { role: 'user', content: fix }]);
       const again = tidy(r);
-      if (again.titulos.length >= t.titulos.length) t = again;
-      else t = { ...again, titulos: t.titulos };
+      t = {
+        ...again,
+        titulos: again.titulos.length >= t.titulos.length ? again.titulos : t.titulos,
+        // the list is not what was being fixed: keep the fuller one
+        citados: again.citados.length >= t.citados.length ? again.citados : t.citados,
+      };
     } catch { /* keep the first answer, cut below */ }
   }
   return {
     titulos: t.titulos.slice(0, 10),
     descricao: fit(t.descricao, DESC_MAX),
     resumo: fit(t.resumo, SUMMARY_MAX),
+    citados: t.citados,
   };
 }
 
@@ -448,6 +487,11 @@ class Transcriber {
       '',
       `Resumo (${t.resumo.length} caracteres)`,
       t.resumo,
+      '',
+      'Ferramentas, sites, materiais e prompts citados (para pôr os links na aula)',
+      ...(t.citados.length
+        ? t.citados.map((c) => `- ${c.nome} (${c.tipo})${c.detalhe ? `: ${c.detalhe}` : ''}${c.prometido ? ' · prometido na aula' : ''}`)
+        : ['Nada citado.']),
       '',
     ].join('\n');
     await fsp.writeFile(textsFile, body, 'utf8');

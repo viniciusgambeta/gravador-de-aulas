@@ -441,7 +441,7 @@
           </details>
         </section>
         <section class="set-pane" data-pane="ai" hidden>
-          <header class="pane-head"><h3>Transcrição e textos</h3><p>Cada aula ganha a transcrição e, a partir dela, 10 ideias de título, uma descrição e um resumo.</p></header>
+          <header class="pane-head"><h3>Transcrição e textos</h3><p>Cada aula ganha a transcrição e, a partir dela, 10 ideias de título, uma descrição, um resumo e a lista de ferramentas, sites, materiais e prompts citados.</p></header>
           <div class="set-row">
             <div class="set-label"><b>Transcrever cada aula ao terminar a gravação</b><small>Roda em segundo plano e pausa se você começar a gravar. Na pasta da aula ficam “Transcrição.txt” e “Títulos, descrição e resumo.txt”. Na galeria, dá para transcrever qualquer aula pelo menu ⋯.</small></div>
             <input type="checkbox" class="switch" id="set-transcribe" />
@@ -641,7 +641,7 @@
           <button class="btn sm" id="cut-pauses" title="Encontra e remove silêncios longos"><i data-icon="wand" data-size="15"></i> Remover pausas</button>
           <div class="pop" id="cut-pause-pop" hidden>
             <h4>Remover pausas longas</h4>
-            <p>Corta os silêncios para a aula ficar mais dinâmica. Fica só um respiro curto em volta da fala.</p>
+            <p>Corta os silêncios para a aula ficar mais dinâmica. Fica só um respiro curto em volta da fala. Marcas de erro e transições continuam na linha do tempo.</p>
             <label class="pop-slider"><span>Pausas com mais de</span><output id="cut-pause-val">0,6 s</output>
               <input type="range" id="cut-pause-min" min="0.3" max="3" step="0.1" value="0.6" /></label>
             <label class="pop-slider"><span>Respiro em volta da fala</span><output id="cut-pause-pad-val">0,15 s</output>

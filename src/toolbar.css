@@ -101,3 +101,4 @@ button { font: inherit; color: inherit; }
 
 .b.zoom-on { background: #3ee08f; color: #06240f; font-weight: 700; padding: 0 12px; }
 .b.zoom-on:hover { background: #5cf0a5; }
+.b.mark.trans.flash { background: #7b80ff; color: #fff; }

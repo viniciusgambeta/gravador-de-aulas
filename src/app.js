@@ -2355,6 +2355,7 @@ async function startRecording() {
   const videoTrack = compositor.startOutput(prefs.fps);
   R.recorders.main = makeRecorder('main', new MediaStream([videoTrack, mixer.track]), mime);
   R.markers = [];
+  R.transMarks = [];
   // Light copy for the editor; optional, it never gets in the recording's way.
   try {
     const small = compositor.startPreviewOutput();
@@ -2399,6 +2400,15 @@ function beginRecording() {
 function markMistake() {
   if (R.state !== 'recording' || !R.startedAt) return;
   R.markers.push(Math.round(elapsed() / 10) / 100);
+  sendBarStatus();
+}
+
+// "Transição": a transition goes here; the editor puts it in (at the pause nearest the mark).
+function markTransition() {
+  if (R.state !== 'recording' || !R.startedAt) return;
+  const t = Math.round(elapsed() / 10) / 100;
+  if (R.transMarks.some((x) => Math.abs(x - t) < 1)) return; // a double press
+  R.transMarks.push(t);
   sendBarStatus();
 }
 
@@ -2471,7 +2481,7 @@ async function stopRecording({ discard = false } = {}) {
       const d = DIMS[R.orientation];
       const res = await api.rec.finish({
         mime: R.mime,
-        meta: { orientation: R.orientation, width: d.w, height: d.h, fps: prefs.fps, stereo: R.stereo, screenCrop: activeCrop(), syncMs: R.syncMs, markers: R.markers, zooms: R.zooms, scenes: R.scenes },
+        meta: { orientation: R.orientation, width: d.w, height: d.h, fps: prefs.fps, stereo: R.stereo, screenCrop: activeCrop(), syncMs: R.syncMs, markers: R.markers, transMarks: R.transMarks, zooms: R.zooms, scenes: R.scenes },
       });
       if (res.warning) toast(res.warning, 'error', 9000);
       project = {
@@ -2485,6 +2495,7 @@ async function stopRecording({ discard = false } = {}) {
         removed: [],
         audioDelay: 0, // already in sync: the voice was delayed while recording
         markers: R.markers || [],
+        transMarks: R.transMarks || [],
         zooms: R.zooms || [],
         scenes: R.scenes || null,
         zoomSource: res.zoomSource || null,
@@ -2538,6 +2549,7 @@ function sendBarStatus() {
     micOn: !!streams.mic,
     micWarn: !!R.micWarn,
     marks: (R.markers || []).length,
+    trans: (R.transMarks || []).length,
     zoom: !!R.zoomOn,
   });
 }
@@ -2761,6 +2773,7 @@ function editItem(item) {
     audioDelay: Number.isFinite(e.audioDelay) ? e.audioDelay : undefined,
     preview: e.preview || null,
     markers: e.markers || [],
+    transMarks: e.transMarks || [],
     blurs: e.blurs || [],
     zooms: e.zooms || [],
     scenes: e.scenes || null,
@@ -3058,6 +3071,8 @@ function bindRecordingEvents() {
       markMistake();
     } else if (name === 'zoom') {
       toggleZoom();
+    } else if (name === 'transition') {
+      markTransition();
     } else if (name.startsWith('layout:')) {
       const l = layouts()[Number(name.split(':')[1])];
       if (l) setActiveLayout(l.id);
@@ -3070,6 +3085,7 @@ function bindRecordingEvents() {
     else if (a.type === 'discard') stopRecording({ discard: true });
     else if (a.type === 'mark') markMistake();
     else if (a.type === 'zoom' && R.zoomOn) toggleZoom();
+    else if (a.type === 'transition') markTransition();
     else if (a.type === 'layout') {
       const l = layouts()[a.index];
       if (l) setActiveLayout(l.id);
