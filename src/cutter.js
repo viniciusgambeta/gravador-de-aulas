@@ -2095,7 +2095,9 @@ export class Cutter {
   }
 
   // The zoom on at `src`, how far in it is (0..1, eased) and its geometry.
-  zoomAt(src) {
+  // (Named apart from zoomAt(), which zooms the timeline: sharing the name
+  // took the timeline zoom away.)
+  zoomEffectAt(src) {
     for (const z of this.zooms) {
       const end = this.zoomEnd(z);
       if (src < z.a || src >= end) continue;
@@ -2146,7 +2148,7 @@ export class Cutter {
   renderZoom() {
     if (!this.p || !this.zooms.length) { this.clearZoomCanvas(); return; }
     const src = this.srcOf(this.t);
-    const hit = src == null ? null : this.zoomAt(src);
+    const hit = src == null ? null : this.zoomEffectAt(src);
     const editing = hit && this.zoomSel === hit.z.id && !this.playing;
     const v = this.active;
     this.syncZoomVideo(hit && !editing ? hit : null);
