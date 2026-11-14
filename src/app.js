@@ -67,6 +67,10 @@ const prefs = {
   logoSize: 12, // % of the frame width
   logoOpacity: 0.9,
   mdeAuto: false, // send to the MDE lessons panel right after exporting
+  transcribeAuto: true, // transcribe every lesson when its recording is saved
+  whisperModel: 'medium', // small | medium | large-v3
+  aiModel: 'gpt-5-mini', // OpenAI model for titles, description and summary
+  pythonPath: '', // empty = find the Python with faster-whisper on its own
   mdeBaseUrl: '', // empty = default API address
   ...(saved.prefs || {}),
 };
@@ -214,7 +218,117 @@ const gallery = new Gallery({
   canMde: () => mdeInfo.hasKey,
   onMdeSend: (item) => sendToMde(item.folder, item.main, item.title, { fresh: item.mde && item.mde.status === 'ready' }),
   onMdeOpen: (url) => api.mde.open(url),
+  onTranscribe: (item) => transcribeLesson(item),
+  getTranscription: (item) => (item.folder && liveTr.get(item.folder)) || item.transcricao || null,
 });
+
+// ================================================================== transcription and texts
+
+const liveTr = new Map(); // folder -> latest status
+let aiInfo = { hasKey: false, last4: '' };
+let aiEditingKey = false;
+
+async function transcribeLesson(item) {
+  try {
+    await api.transcribe.start(item.folder);
+    liveTr.set(item.folder, { state: 'queued' });
+    if (gallery.isOpen) gallery.render();
+    toast(`“${item.title}” entrou na fila para transcrever.`, 'ok', 3500);
+  } catch (err) {
+    toast(cleanError(err), 'error', 7000);
+  }
+}
+
+function renderTrPill() {
+  const running = [...liveTr.values()].filter((s) => s.state === 'running' || s.state === 'queued');
+  const pill = $('#tr-pill');
+  pill.hidden = !running.length;
+  if (!running.length) return;
+  const cur = running.find((s) => s.state === 'running') || running[0];
+  const text = cur.state === 'queued' ? 'Na fila para transcrever'
+    : cur.step === 'textos' ? 'Escrevendo títulos'
+      : cur.step === 'audio' ? 'Preparando o áudio' : `Transcrevendo ${Math.round((cur.pct || 0) * 100)}%`;
+  $('#tr-pill-text').textContent = running.length > 1 ? `${text} · +${running.length - 1}` : text;
+  pill.title = `${cur.title || 'Aula'}${cur.device === 'cuda' ? ' · na placa de vídeo' : cur.device === 'cpu' ? ' · no processador' : ''}`;
+}
+
+function bindTranscription() {
+  api.transcribe.onStatus((st) => {
+    const prev = liveTr.get(st.folder) || {};
+    liveTr.set(st.folder, { ...prev, ...st });
+    renderTrPill();
+    if (gallery.isOpen && (st.state !== 'running' || prev.state !== 'running')) gallery.markStale();
+    const name = st.title ? `“${st.title}”` : 'da aula';
+    if (st.state === 'done') {
+      toast(st.texts ? `Transcrição e títulos prontos para ${name}.` : `Transcrição pronta para ${name}.`, 'ok', 12000,
+        { label: 'Abrir', onClick: () => api.openPath(st.textsFile || st.file) });
+    } else if (st.state === 'error') {
+      toast(`Transcrição de ${name}: ${st.message}`, 'error', 15000);
+    }
+  });
+  $('#tr-pill').addEventListener('click', () => setView('gallery'));
+  $('#set-transcribe').addEventListener('change', (e) => { prefs.transcribeAuto = e.target.checked; persist(); });
+  $('#set-whisper-model').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-v]');
+    if (!b) return;
+    prefs.whisperModel = b.dataset.v;
+    persist();
+    renderAiPane();
+  });
+  $('#ai-model').addEventListener('change', (e) => { prefs.aiModel = e.target.value.trim() || 'gpt-5-mini'; persist(); renderAiPane(); });
+  $('#set-python').addEventListener('change', (e) => { prefs.pythonPath = e.target.value.trim(); persist(); refreshAiInfo(true); });
+  $('#whisper-check').addEventListener('click', () => refreshAiInfo(true));
+  $('#ai-save').addEventListener('click', async () => {
+    const input = $('#ai-key');
+    const key = input.value.trim();
+    const msg = $('#ai-msg');
+    const say = (text, kind = '') => { msg.hidden = !text; msg.className = `mde-msg ${kind}`; msg.textContent = text || ''; };
+    if (!key) { say('Cole a chave primeiro.', 'bad'); return; }
+    $('#ai-save').disabled = true;
+    say('Conferindo a chave…');
+    const res = await api.ai.setKey(key).catch((err) => ({ ok: false, message: cleanError(err) }));
+    $('#ai-save').disabled = false;
+    input.value = '';
+    aiInfo = { hasKey: !!res.hasKey, last4: res.last4 || '' };
+    if (res.ok) {
+      aiEditingKey = false;
+      say('');
+      toast('Chave da OpenAI salva.', 'ok');
+    } else if (/recusou/.test(res.message || '')) {
+      aiInfo = await api.ai.clearKey();
+      say(res.message, 'bad');
+    } else {
+      aiEditingKey = false;
+      say(res.message || '', 'bad');
+    }
+    renderAiPane();
+  });
+  $('#ai-key').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#ai-save').click(); });
+  $('#ai-change').addEventListener('click', () => { aiEditingKey = true; renderAiPane(); $('#ai-key').focus(); });
+  $('#ai-remove').addEventListener('click', async () => { aiInfo = await api.ai.clearKey(); renderAiPane(); });
+}
+
+async function refreshAiInfo(force = false) {
+  $('#whisper-title').textContent = 'Procurando o Whisper…';
+  $('#whisper-sub').textContent = '';
+  const info = await api.transcribe.info(force).catch((err) => ({ ok: false, message: cleanError(err) }));
+  aiInfo = { hasKey: !!info.hasKey, last4: info.last4 || '' };
+  $('#whisper-title').textContent = info.ok ? `Whisper pronto · faster-whisper ${info.version}` : 'Whisper não encontrado';
+  $('#whisper-sub').textContent = info.ok
+    ? (info.gpu ? 'Usa a placa de vídeo NVIDIA: uma aula de 30 min leva poucos minutos.' : 'Sem placa de vídeo compatível: usa o processador (bem mais lento).')
+    : `${info.message || ''} Instale o Python e rode “pip install faster-whisper”.`;
+  renderAiPane();
+}
+
+function renderAiPane() {
+  $('#set-transcribe').checked = prefs.transcribeAuto !== false;
+  $$('#set-whisper-model button').forEach((b) => b.classList.toggle('on', b.dataset.v === (prefs.whisperModel || 'medium')));
+  $('#ai-model').value = prefs.aiModel || 'gpt-5-mini';
+  $('#set-python').value = prefs.pythonPath || '';
+  $('#ai-connected').hidden = !aiInfo.hasKey || aiEditingKey;
+  $('#ai-form').hidden = aiInfo.hasKey && !aiEditingKey;
+  $('#ai-conn-sub').textContent = `Chave •••• ${aiInfo.last4}`;
+}
 
 // ================================================================== Comunidade MDE
 
@@ -1711,13 +1825,14 @@ function setSettingsTab(tab) {
   $$('.set-pane').forEach((p) => { p.hidden = p.dataset.pane !== tab; });
   $('#settings-body').scrollTop = 0;
   if (tab === 'mde') refreshMdeInfo();
+  if (tab === 'ai') refreshAiInfo();
 }
 
 function openSettings(section) {
   closeModals();
   renderSettings();
   $('#settings-modal').hidden = false;
-  const tab = { intro: 'intro', transition: 'intro', mde: 'mde' }[section] || 'rec';
+  const tab = { intro: 'intro', transition: 'intro', mde: 'mde', ai: 'ai' }[section] || 'rec';
   setSettingsTab(tab);
   if (section === 'transition') $('#set-trans-anchor').scrollIntoView({ block: 'start' });
 }
@@ -2948,6 +3063,7 @@ renderSourcesHint();
 renderChips();
 persist();
 bindMde();
+bindTranscription();
 refreshMdeInfo();
 bindExtras();
 applyLogo();

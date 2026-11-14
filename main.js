@@ -9,6 +9,7 @@ const os = require('os');
 const { spawn } = require('child_process');
 const { pathToFileURL, fileURLToPath } = require('url');
 const { Mde, publicState } = require('./mde');
+const { Transcriber, checkKey, TRANSCRIPT_FILE, TEXTS_FILE } = require('./transcribe');
 const PKG = require('./package.json');
 
 // 'stable' is the installed app; a 'beta' build installs side by side with it
@@ -1176,6 +1177,9 @@ async function galleryItemFromFolder(folder) {
     return {
       edit,
       mde: publicState(proj.mde),
+      transcricao: proj.transcricao ? { state: proj.transcricao.state, step: proj.transcricao.step, message: proj.transcricao.message || '' } : null,
+      transcriptFile: exists(path.join(folder, TRANSCRIPT_FILE)) ? path.join(folder, TRANSCRIPT_FILE) : null,
+      textsFile: exists(path.join(folder, TEXTS_FILE)) ? path.join(folder, TEXTS_FILE) : null,
       id: folder,
       kind: 'project',
       folder,
@@ -1487,6 +1491,7 @@ async function importStableSettings() {
   try {
     const s = JSON.parse(await fsp.readFile(file, 'utf8'));
     delete s.mdeKeyEnc; // encrypted for the installed app only: the key is entered again
+    delete s.openaiKeyEnc;
     const mine = app.getPath('userData');
     const introDir = path.join(stableDir, 'intro');
     if (fs.existsSync(introDir)) await fsp.cp(introDir, path.join(mine, 'intro'), { recursive: true });
@@ -1530,6 +1535,73 @@ async function applyBundledDefaults() {
     await fsp.mkdir(app.getPath('userData'), { recursive: true });
     await fsp.writeFile(SETTINGS_FILE(), JSON.stringify(settingsCache, null, 2));
   } catch { /* a broken bundle just means factory defaults */ }
+}
+
+// ---------------------------------------------------------------- transcription and texts (Whisper + OpenAI)
+
+// The OpenAI key, like the MDE one: encrypted with Windows DPAPI, never sent to the page.
+function openaiKey() {
+  const enc = readSettings().openaiKeyEnc;
+  if (!enc) return '';
+  try {
+    return safeStorage.decryptString(Buffer.from(enc, 'base64'));
+  } catch {
+    return '';
+  }
+}
+
+function aiInfo() {
+  const key = openaiKey();
+  return { hasKey: !!key, last4: key ? key.slice(-4) : '' };
+}
+
+const transcriber = new Transcriber({
+  ffmpegPath,
+  scriptPath: app.isPackaged ? path.join(process.resourcesPath, 'transcrever.py') : path.join(__dirname, 'scripts', 'transcrever.py'),
+  getConfig: () => {
+    const p = readSettings().prefs || {};
+    return { python: p.pythonPath || '', model: p.whisperModel || 'medium', apiKey: openaiKey(), aiModel: (p.aiModel || '').trim() || 'gpt-5-mini' };
+  },
+  readProject,
+  writeProject,
+  notify: (status) => sendMain('transcribe:status', status),
+});
+
+// Lessons left waiting (the app was closed mid-way) pick up where they were.
+async function resumeTranscriptions() {
+  const dir = (readSettings().prefs || {}).outDir || defaultOutDir();
+  let entries = [];
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const folder = path.join(dir, e.name);
+    const proj = await readProject(folder);
+    const st = proj && proj.transcricao && proj.transcricao.state;
+    if (st === 'queued' || st === 'running') transcriber.enqueue(folder);
+  }
+}
+
+function registerTranscribeIpc() {
+  ipcMain.handle('transcribe:info', async (_e, force) => ({ ...(await transcriber.detect(!!force)), ...aiInfo() }));
+  ipcMain.handle('transcribe:start', (_e, folder) => {
+    if (!folder || !fs.existsSync(path.join(folder, 'projeto.json'))) throw new Error('Só dá para transcrever aulas gravadas por este app.');
+    transcriber.enqueue(folder, { force: true });
+    return true;
+  });
+  ipcMain.handle('ai:setKey', async (_e, key) => {
+    const clean = String(key || '').trim();
+    if (!clean) return { ok: false, message: 'Cole a chave primeiro.' };
+    if (!safeStorage.isEncryptionAvailable()) return { ok: false, message: 'O Windows não permitiu guardar a chave com segurança.' };
+    settingsCache = { ...readSettings(), openaiKeyEnc: safeStorage.encryptString(clean).toString('base64') };
+    writeSettingsSoon();
+    return { ...(await checkKey(clean)), ...aiInfo() };
+  });
+  ipcMain.handle('ai:clearKey', () => {
+    settingsCache = { ...readSettings() };
+    delete settingsCache.openaiKeyEnc;
+    writeSettingsSoon();
+    return aiInfo();
+  });
 }
 
 // ---------------------------------------------------------------- MDE (lesson upload)
@@ -1622,6 +1694,7 @@ function registerMdeIpc() {
 
 function registerIpc() {
   registerMdeIpc();
+  registerTranscribeIpc();
   registerExtrasIpc();
   ipcMain.handle('app:info', () => ({
     version: app.getVersion(),
@@ -1793,6 +1866,7 @@ function registerIpc() {
       zooms: meta.zooms || [],
       scenes: meta.scenes || null,
     });
+    if ((readSettings().prefs || {}).transcribeAuto !== false) transcriber.enqueue(folder);
     const stat = await fsp.stat(done.main);
     return {
       folder,
@@ -1941,6 +2015,7 @@ function registerIpc() {
   // --- recording UI orchestration (main window <-> floating bar)
   ipcMain.handle('ui:startCountdown', async (_e, { seconds, layouts, active, orientation }) => {
     recording = true;
+    transcriber.pause(); // the recording comes first
     syncShortcuts();
     if (keepAwakeId == null) keepAwakeId = powerSaveBlocker.start('prevent-display-sleep');
     if ((readSettings().prefs || {}).minimizeOnRecord && mainWin && !mainWin.isMinimized()) mainWin.minimize();
@@ -1969,6 +2044,7 @@ function registerIpc() {
 
   ipcMain.handle('ui:finalized', () => {
     recording = false;
+    transcriber.resume();
     syncShortcuts();
     if (keepAwakeId != null) { powerSaveBlocker.stop(keepAwakeId); keepAwakeId = null; }
     if (quitAfterFinish) app.quit();
@@ -2022,6 +2098,7 @@ app.whenReady().then(async () => {
   createMainWindow();
   if (CHANNEL === 'stable') registerShortcuts();
   setTimeout(resumeMdeUploads, 4000); // pick up uploads interrupted by a restart
+  setTimeout(resumeTranscriptions, 8000);
 });
 
 app.on('second-instance', () => {

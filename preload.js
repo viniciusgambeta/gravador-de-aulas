@@ -15,6 +15,15 @@ contextBridge.exposeInMainWorld('api', {
   showItem: (p) => ipcRenderer.invoke('shell:showItem', p),
   openPath: (p) => ipcRenderer.invoke('shell:openPath', p),
   checkUpdate: () => ipcRenderer.invoke('app:checkUpdate'),
+  transcribe: {
+    info: (force) => ipcRenderer.invoke('transcribe:info', force),
+    start: (folder) => ipcRenderer.invoke('transcribe:start', folder),
+    onStatus: on('transcribe:status'),
+  },
+  ai: {
+    setKey: (key) => ipcRenderer.invoke('ai:setKey', key),
+    clearKey: () => ipcRenderer.invoke('ai:clearKey'),
+  },
   zoom: {
     cursor: (displayId) => ipcRenderer.invoke('zoom:cursor', displayId),
     frame: (rect) => ipcRenderer.send('zoom:frame', rect),

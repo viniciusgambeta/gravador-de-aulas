@@ -41,7 +41,7 @@ export function mdeBadge(m) {
 
 export class Gallery {
   constructor(opts) {
-    Object.assign(this, opts); // api, toast, confirm, getDir, onWatch, onEdit, onEmptyAction, getMde, canMde, onMdeSend, onMdeOpen
+    Object.assign(this, opts); // api, toast, confirm, getDir, onWatch, onEdit, onEmptyAction, getMde, canMde, onMdeSend, onMdeOpen, onTranscribe, getTranscription
     this.el = $('#gallery');
     this.grid = $('#gal-grid');
     this.menu = $('#gal-menu');
@@ -123,6 +123,7 @@ export class Gallery {
               ${it.status === 'draft' ? '<span class="gal-badge draft" title="Gravada, mas ainda não exportada">Rascunho</span>' : ''}
               ${vertical ? `<span class="gal-badge orient">${'9:16'}</span>` : ''}
               ${mdeBadge(this.getMde(it))}
+              ${this.trBadge(it)}
             </div>
             <span class="gal-dur">${fmtDur(it.duration)}</span>
             <div class="gal-hover">
@@ -139,6 +140,15 @@ export class Gallery {
           </div>
         </article>`;
     }).join('');
+  }
+
+  trBadge(it) {
+    const t = this.getTranscription ? this.getTranscription(it) : it.transcricao;
+    if (!t || !t.state) return '';
+    if (t.state === 'running') return `<span class="gal-badge tr">${t.step === 'textos' ? 'Escrevendo títulos' : `Transcrevendo${t.pct ? ` ${Math.round(t.pct * 100)}%` : ''}`}</span>`;
+    if (t.state === 'queued') return '<span class="gal-badge tr">Na fila para transcrever</span>';
+    if (t.state === 'error') return `<span class="gal-badge mde bad" title="${esc(t.message || '')}">Transcrição · falhou</span>`;
+    return '';
   }
 
   itemFrom(el) {
@@ -187,6 +197,9 @@ export class Gallery {
       if (act === 'edit') this.onEdit(it);
       else if (act === 'rename') this.startRename(it);
       else if (act === 'folder') this.api.showItem(it.main);
+      else if (act === 'transcribe') this.onTranscribe(it);
+      else if (act === 'texts' && it.textsFile) this.api.openPath(it.textsFile);
+      else if (act === 'transcript' && it.transcriptFile) this.api.openPath(it.transcriptFile);
       else if (act === 'mde-send') this.onMdeSend(it);
       else if (act === 'mde-open') { const m = this.getMde(it); if (m && m.adminUrl) this.onMdeOpen(m.adminUrl); }
       else if (act === 'delete') this.remove(it);
@@ -209,6 +222,13 @@ export class Gallery {
     sendBtn.hidden = it.kind !== 'project' || it.status !== 'ready' || !this.canMde() || busy;
     sendBtn.lastChild.textContent = m && m.status === 'ready' ? ' Enviar de novo ao MDE' : ' Enviar para o MDE';
     this.menu.querySelector('[data-gal-act="mde-open"]').hidden = !(m && m.adminUrl);
+    const t = this.getTranscription ? this.getTranscription(it) : it.transcricao;
+    const busyTr = t && (t.state === 'running' || t.state === 'queued');
+    const trBtn = this.menu.querySelector('[data-gal-act="transcribe"]');
+    trBtn.hidden = it.kind !== 'project' || busyTr;
+    trBtn.lastChild.textContent = it.transcriptFile ? ' Transcrever de novo' : ' Transcrever e escrever títulos';
+    this.menu.querySelector('[data-gal-act="texts"]').hidden = !it.textsFile;
+    this.menu.querySelector('[data-gal-act="transcript"]').hidden = !it.transcriptFile;
     this.menu.hidden = false;
     const r = anchor.getBoundingClientRect();
     const w = this.menu.offsetWidth;

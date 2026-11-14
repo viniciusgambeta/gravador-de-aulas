@@ -23,6 +23,7 @@
         <button class="btn ghost sm" id="btn-undo" title="Desfazer (Ctrl+Z)"><i data-icon="undo" data-size="16"></i></button>
         <button class="btn ghost sm" id="btn-redo" title="Refazer (Ctrl+Shift+Z)"><i data-icon="redo" data-size="16"></i></button>
         <span class="divider"></span>
+        <button class="exp-pill tr-pill" id="tr-pill" hidden title="Transcrição em andamento"><span class="spinner"></span><span id="tr-pill-text">Transcrevendo</span></button>
         <button class="exp-pill" id="exp-pill" hidden title="Exportação em andamento: clique para ver"><span class="spinner"></span><span id="exp-pill-pct">0%</span></button>
         <button class="btn ghost sm" id="btn-script" title="Roteiro flutuante (não aparece na gravação)"><i data-icon="script" data-size="16"></i> Roteiro</button>
         <button class="btn ghost sm" id="btn-open-video" title="Abrir um vídeo no editor de cortes"><i data-icon="scissors" data-size="16"></i> Abrir vídeo</button>
@@ -216,6 +217,7 @@
           <button data-tab="final"><i data-icon="film" data-size="16"></i> Vídeo final</button>
           <button data-tab="intro"><i data-icon="layers3" data-size="16"></i> Intro, transição e logo</button>
           <button data-tab="mde"><i data-icon="external" data-size="16"></i> Comunidade MDE <span class="tab-dot" id="mde-tab-dot" hidden></span></button>
+          <button data-tab="ai"><i data-icon="script" data-size="16"></i> Transcrição e textos</button>
           <button data-tab="keys"><i data-icon="keyboard" data-size="16"></i> Atalhos</button>
         </nav>
         <div class="settings-body" id="settings-body">
@@ -438,6 +440,55 @@
             </div>
           </details>
         </section>
+        <section class="set-pane" data-pane="ai" hidden>
+          <header class="pane-head"><h3>Transcrição e textos</h3><p>Cada aula ganha a transcrição e, a partir dela, 10 ideias de título, uma descrição e um resumo.</p></header>
+          <div class="set-row">
+            <div class="set-label"><b>Transcrever cada aula ao terminar a gravação</b><small>Roda em segundo plano e pausa se você começar a gravar. Na pasta da aula ficam “Transcrição.txt” e “Títulos, descrição e resumo.txt”. Na galeria, dá para transcrever qualquer aula pelo menu ⋯.</small></div>
+            <input type="checkbox" class="switch" id="set-transcribe" />
+          </div>
+          <h4 class="set-group">Whisper · transcrição neste computador</h4>
+          <div class="set-row">
+            <div class="set-label"><b id="whisper-title">—</b><small id="whisper-sub"></small></div>
+            <button class="btn" id="whisper-check">Verificar</button>
+          </div>
+          <div class="set-row">
+            <div class="set-label"><b>Qualidade da transcrição</b><small>Quanto melhor, mais lenta. Com placa de vídeo NVIDIA, até a máxima sai rápida.</small></div>
+            <div class="seg" id="set-whisper-model">
+              <button data-v="small">Rápida</button>
+              <button data-v="medium">Boa</button>
+              <button data-v="large-v3">Máxima</button>
+            </div>
+          </div>
+          <h4 class="set-group">OpenAI · títulos, descrição e resumo</h4>
+          <div class="mde-card">
+            <div class="mde-connected" id="ai-connected" hidden>
+              <span class="mde-dot ok"></span>
+              <div class="mde-conn-text"><b id="ai-conn-title">Chave cadastrada</b><small id="ai-conn-sub">Chave •••• 0000</small></div>
+              <button class="btn sm ghost" id="ai-change">Trocar chave</button>
+              <button class="btn sm ghost" id="ai-remove">Remover</button>
+            </div>
+            <div class="mde-form" id="ai-form">
+              <label class="field-label" for="ai-key">Chave da API da OpenAI</label>
+              <div class="mde-key-row">
+                <input type="password" id="ai-key" class="text-input" placeholder="Cole aqui a chave (sk-…)" autocomplete="off" spellcheck="false" />
+                <button class="btn primary" id="ai-save">Salvar e testar</button>
+              </div>
+              <small class="field-help">Crie em platform.openai.com → API keys. Ela fica guardada criptografada neste computador e só é usada para escrever os textos das aulas. Sem a chave, as aulas são transcritas, mas sem os títulos.</small>
+              <p class="mde-msg" id="ai-msg" hidden></p>
+            </div>
+          </div>
+          <details class="set-advanced">
+            <summary>Avançado</summary>
+            <div class="set-row">
+              <div class="set-label"><b>Modelo da OpenAI</b><small>Padrão: gpt-5-mini.</small></div>
+              <input type="text" id="ai-model" class="text-input mono" spellcheck="false" placeholder="gpt-5-mini" />
+            </div>
+            <div class="set-row">
+              <div class="set-label"><b>Python com o faster-whisper</b><small>Deixe em branco para achar sozinho.</small></div>
+              <input type="text" id="set-python" class="text-input mono" spellcheck="false" placeholder="automático" />
+            </div>
+          </details>
+        </section>
         <section class="set-pane" data-pane="keys" hidden>
           <header class="pane-head"><h3>Atalhos</h3><p>Para gravar e editar mais rápido.</p></header>
         <div class="shortcuts">
@@ -525,6 +576,9 @@
       <button data-gal-act="rename"><i data-icon="pencil" data-size="15"></i> Renomear</button>
       <button data-gal-act="mde-send"><i data-icon="external" data-size="15"></i> Enviar para o MDE</button>
       <button data-gal-act="mde-open"><i data-icon="external" data-size="15"></i> Abrir aula no MDE</button>
+      <button data-gal-act="transcribe"><i data-icon="script" data-size="15"></i> Transcrever e escrever títulos</button>
+      <button data-gal-act="texts"><i data-icon="script" data-size="15"></i> Abrir títulos e descrição</button>
+      <button data-gal-act="transcript"><i data-icon="script" data-size="15"></i> Abrir transcrição</button>
       <button data-gal-act="folder"><i data-icon="folder" data-size="15"></i> Mostrar na pasta</button>
       <span class="menu-sep"></span>
       <button data-gal-act="delete" class="danger"><i data-icon="trash" data-size="15"></i> Excluir</button>

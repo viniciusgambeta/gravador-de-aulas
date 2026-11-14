@@ -1181,3 +1181,7 @@ body.in-gallery .title-actions .divider { display: none; }
 .zoom-box .h.se { right: -7px; bottom: -7px; cursor: nwse-resize; }
 .cut-blur-flag.zoom { background: rgba(28, 160, 96, .95); }
 #cut-zoomfx.active { background: rgba(62, 224, 143, .18); border-color: #3ee08f; color: #fff; }
+
+/* transcription running in the background */
+.tr-pill { border-color: rgba(62, 224, 143, .45); background: rgba(62, 224, 143, .12); }
+.gal-badge.tr { background: rgba(62, 224, 143, .18); color: #9ff0c4; }
