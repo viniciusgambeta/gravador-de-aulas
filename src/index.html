@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob: file:; media-src 'self' blob: file:; script-src 'self'; worker-src blob:; style-src 'self' 'unsafe-inline'" />
-  <title>Gravador de Aulas</title>
+  <title>Honk!</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -11,8 +11,8 @@
     <!-- ============================================================ title bar -->
     <header class="titlebar">
       <div class="brand">
-        <span class="brand-mark"><span></span></span>
-        <span class="brand-name">Gravador de Aulas</span>
+        <img class="brand-logo" src="../build/icon.png" alt="" />
+        <span class="brand-name">Honk!</span>
         <nav class="nav seg" id="nav">
           <button data-view="studio" class="on"><i data-icon="camera" data-size="15"></i> Estúdio</button>
           <button data-view="gallery"><i data-icon="grid" data-size="15"></i> Galeria</button>
@@ -276,6 +276,10 @@
             <button data-v="standard">Equilibrado</button>
             <button data-v="high">Máxima qualidade</button>
           </div>
+        </div>
+        <div class="set-row">
+          <div class="set-label"><b>Exportar mais rápido</b><small>Cerca de 40% menos tempo de exportação. Letras bem pequenas ficam um pouco menos nítidas; o arquivo continua leve.</small></div>
+          <input type="checkbox" class="switch" id="set-fast" />
         </div>
         <div class="set-row">
           <div class="set-label"><b>Abrir o editor de cortes ao terminar</b><small>Desligado, o vídeo é exportado direto, com a intro e o áudio nivelado.</small></div>
@@ -678,6 +682,47 @@
       </div>
       <div class="cut-right">
         <span class="cut-summary" id="cut-summary"></span>
+        <div class="pop-anchor">
+          <button class="btn ghost sm icon" id="cut-keys" title="Atalhos do teclado (?)"><i data-icon="keyboard" data-size="16"></i></button>
+          <div class="pop keys-pop" id="cut-keys-pop" hidden>
+            <h4>Atalhos do editor</h4>
+            <div class="keys-cols">
+            <div class="keys-grid">
+              <b>Tocar</b>
+              <span><kbd>Espaço</kbd></span><span>toca e pausa</span>
+              <span><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></span><span>volta · pausa · acelera</span>
+              <span><kbd>←</kbd> <kbd>→</kbd></span><span>1 segundo (<kbd>Shift</kbd>: 5 s)</span>
+              <span><kbd>,</kbd> <kbd>.</kbd></span><span>um quadro</span>
+              <span><kbd>Home</kbd> <kbd>End</kbd></span><span>início e fim</span>
+              <b>Cortar</b>
+              <span>Arrastar</span><span>seleciona (gruda entre as palavras; <kbd>Alt</kbd> solta)</span>
+              <span>Dois cliques</span><span>seleciona o trecho inteiro entre dois cortes</span>
+              <span><kbd>I</kbd> <kbd>O</kbd></span><span>início e fim da seleção na agulha</span>
+              <span><kbd>P</kbd></span><span>ouve como fica sem a seleção</span>
+              <span><kbd>Del</kbd></span><span>remove a seleção (ou restaura o corte em foco)</span>
+              <span><kbd>Q</kbd> <kbd>W</kbd></span><span>corta tudo antes / depois da agulha</span>
+              <span><kbd>Ctrl</kbd>+<kbd>Z</kbd> <kbd>Ctrl</kbd>+<kbd>Y</kbd></span><span>desfaz e refaz</span>
+            </div>
+            <div class="keys-grid">
+              <b>Revisar</b>
+              <span><kbd>↑</kbd> <kbd>↓</kbd></span><span>corte anterior / próximo</span>
+              <span><kbd>Enter</kbd></span><span>ouve o corte em foco</span>
+              <span><kbd>N</kbd> <kbd>Shift</kbd>+<kbd>N</kbd></span><span>próximo / anterior erro ou vício</span>
+              <span><kbd>M</kbd></span><span>põe uma marca (em cima de uma, tira)</span>
+              <span><kbd>X</kbd></span><span>“não é vício”: desmarca e segue</span>
+              <b>Efeitos</b>
+              <span><kbd>T</kbd></span><span>transição na emenda ou na agulha</span>
+              <span><kbd>Shift</kbd>+<kbd>Z</kbd></span><span>zoom numa área da tela</span>
+              <span><kbd>B</kbd></span><span>desfoca uma área (senha, chave)</span>
+              <span>Faixas</span><span>arraste a barra para mudar de lugar, as pontas para a duração</span>
+              <b>Linha do tempo</b>
+              <span><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></span><span>aproxima · afasta · vê tudo</span>
+              <span><kbd>Ctrl</kbd> + roda</span><span>zoom onde o mouse está</span>
+              <span><kbd>Z</kbd></span><span>zoom na seleção</span>
+            </div>
+            </div>
+          </div>
+        </div>
         <div class="cut-zoom">
           <button class="btn ghost sm icon" id="cut-zoom-out" title="Diminuir zoom"><i data-icon="zoomOut" data-size="16"></i></button>
           <button class="btn ghost sm icon" id="cut-zoom-in" title="Aumentar zoom (+ ou Ctrl + roda; Z = zoom na seleção)"><i data-icon="zoomIn" data-size="16"></i></button>
@@ -696,7 +741,7 @@
         </div>
       </div>
     </div>
-    <p class="cut-hint"><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> volta · pausa · acelera · <b>Arraste</b> para selecionar (gruda entre as palavras; <kbd>Alt</kbd> solta) e <kbd>Del</kbd> remove · <kbd>N</kbd> próximo erro/vício · <kbd>M</kbd> marca · <kbd>+</kbd> <kbd>−</kbd> <kbd>Z</kbd> zoom · <kbd>Enter</kbd> ouve a emenda · <kbd>T</kbd> transição · <kbd>B</kbd> desfoca · <kbd>Shift</kbd>+<kbd>Z</kbd> zoom</p>
+    <p class="cut-hint"><b>Arraste</b> para selecionar · <kbd>P</kbd> ouve sem o trecho · <kbd>Del</kbd> remove · <kbd>↑</kbd> <kbd>↓</kbd> passa pelos cortes · <kbd>Enter</kbd> ouve o corte · <kbd>N</kbd> próximo erro/vício · <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> volta · pausa · acelera · <kbd>?</kbd> todos os atalhos</p>
   </section>
 
   <!-- ============================================================ export progress -->

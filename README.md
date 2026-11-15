@@ -1,10 +1,12 @@
-# Gravador de Aulas
+# Honk!
 
 App para Windows 10/11 (64 bits) que grava **tela + câmera + microfone**, edita e exporta videoaulas leves em MP4, e envia direto para o painel de aulas da **Comunidade MDE**.
 
+O Honk! é o novo nome do **Gravador de Aulas**. Na primeira vez que abre, ele já traz o que o app antigo tinha neste computador (layouts, intro, transição, logo, preferências e as chaves do MDE e da OpenAI); as aulas continuam na mesma pasta. O app antigo pode ser desinstalado depois.
+
 ## Instalar (equipe)
 
-1. Rode `Gravador-de-Aulas-Setup-<versão>.exe`. O Windows pode mostrar "O Windows protegeu o computador": clique em **Mais informações → Executar assim mesmo** (o instalador não tem assinatura digital).
+1. Rode `Honk-Setup-<versão>.exe`. O Windows pode mostrar "O Windows protegeu o computador": clique em **Mais informações → Executar assim mesmo** (o instalador não tem assinatura digital).
 2. Ao abrir pela primeira vez, o app já vem com os layouts, a intro, o vídeo de transição e as configurações padrão da equipe.
 3. Escolha sua tela, câmera e microfone.
 4. Em **Configurações → Comunidade MDE**, cole a **sua** chave de API (Admin → Chaves de API no painel do MDE) e clique em **Salvar e testar**.
@@ -19,6 +21,10 @@ Se a câmera ou o microfone não aparecerem: Configurações do Windows → Priv
 - **Sincronia da voz com a boca**: calibre cada câmera uma vez batendo palmas (Configurações → Gravação). O atraso medido é compensado já na gravação, então os arquivos saem sincronizados.
 - **Editor**: abre na hora (prévia leve gravada junto); cortes reais; remover pausas com respiro ajustável; achar vícios ("ééé") com um classificador que aprende com as respostas (`X`/`Del`); desfocar áreas sensíveis (senhas, chaves de API) com `B`: a duração é achada sozinha e ajustada numa faixa azul; zoom na tela (`Alt+Shift+Z` na gravação, onde está o mouse, ou `Shift+Z` no editor) com entrada e saída suaves, numa faixa verde; só a tela aproxima (gravada à parte), a câmera fica como está; marcas de erro feitas durante a gravação (`Alt+Shift+M`) com `N` para ir à próxima; faixa de miniaturas; rascunho salvo sozinho; transições "alguns momentos depois"; intro automática; `J`/`K`/`L` (voltar / pausar / acelerar).
 - **Transcrição e textos**: ao terminar a gravação, a aula é transcrita no próprio computador (Whisper, pelo Python com `faster-whisper`; usa a placa de vídeo NVIDIA quando há) e salva em `Transcrição.txt` na pasta da aula. Com a chave da OpenAI cadastrada em Configurações, o app escreve 10 ideias de título, uma descrição (até 450 caracteres) e um resumo (até 100) em `Títulos, descrição e resumo.txt`, junto com a lista de ferramentas, sites, materiais e prompts citados na aula (marcando o que foi prometido), para pôr os links. Pode ser desligado; na galeria, qualquer aula pode ser transcrita pelo menu. Requer `pip install faster-whisper` (para a placa de vídeo, as bibliotecas CUDA vêm do PyTorch com CUDA ou dos pacotes `nvidia-cublas-cu12`/`nvidia-cudnn-cu12`).
+- **Revisão dos cortes**: `P` toca a aula pulando a seleção, para ouvir o corte antes de fazê-lo; `↑`/`↓` passam de corte em corte; dois cliques selecionam o trecho inteiro entre dois cortes; as barras de zoom e desfoque podem ser arrastadas para outro momento; arrastar até a borda rola a linha do tempo.
+- **Gravação à prova de queda**: se o app ou o computador cair no meio de uma gravação, na próxima abertura a aula é remontada a partir do que já estava no disco, com o nome, as marcas de erro, as transições e os zooms, e aparece na Galeria como rascunho.
+- **Exportar mais rápido** (Configurações → Vídeo final): cerca de 40% menos tempo, com letras pequenas um pouco menos nítidas.
+- **Em descanso**: minimizado e sem gravar, o app solta a câmera, o microfone e a captura da tela; fechar o app encerra tudo o que ele estava fazendo (avisa antes se houver uma exportação em andamento).
 - **Layouts**: 10 modelos horizontais e 8 verticais em "Novo".
 - **Vídeo final**: H.264 compacto (≈100–500 MB por hora), áudio nivelado em −16 LUFS sem estourar. A exportação pode continuar em segundo plano (dá para gravar a próxima aula enquanto isso) e avisa na barra de tarefas quando termina.
 - **Galeria**: assistir, editar, renomear, excluir e ver o status de envio ao MDE.
@@ -34,8 +40,12 @@ Se a câmera ou o microfone não aparecerem: Configurações do Windows → Priv
 | `Alt+Shift+M` | Marcar um erro |
 | `Alt+Shift+T` | Marcar uma transição (o editor já a coloca na pausa mais próxima) |
 | `Espaço`, `J`/`K`/`L` | Editor: tocar, voltar, pausar, acelerar |
-| `Del`, `Q`, `W`, `T` | Editor: remover seleção, cortar início/fim, inserir transição |
+| `P`, `Del` | Editor: ouvir como fica sem a seleção, remover a seleção |
+| `↑`/`↓`, `Enter` | Editor: corte anterior/próximo, ouvir o corte em foco |
+| `Q`, `W`, `T` | Editor: cortar início/fim, inserir transição |
+| `N`, `M`, `X` | Editor: próximo erro/vício, pôr ou tirar uma marca, "não é vício" |
 | `Shift+Z`, `B` | Editor: zoom na tela, desfocar uma área |
+| `?` | Editor: todos os atalhos |
 
 ## Desenvolvimento
 

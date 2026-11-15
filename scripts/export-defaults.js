@@ -6,7 +6,10 @@
 const fs = require('fs');
 const path = require('path');
 
-const userData = path.join(process.env.APPDATA, 'Gravador de Aulas');
+// Honk!'s settings (or, before the first run under that name, the earlier app's)
+const userData = ['Honk!', 'Gravador de Aulas Beta', 'Gravador de Aulas'].map((n) => path.join(process.env.APPDATA, n))
+  .find((d) => fs.existsSync(path.join(d, 'settings.json')));
+if (!userData) throw new Error('Nenhuma configuração do Honk! encontrada neste computador.');
 const src = JSON.parse(fs.readFileSync(path.join(userData, 'settings.json'), 'utf8'));
 const out = path.join(__dirname, '..', 'build', 'defaults');
 fs.rmSync(out, { recursive: true, force: true });
@@ -18,6 +21,7 @@ delete prefs.outDir; // each person uses their own Videos folder
 delete prefs.syncByCamera; // measured per camera on each PC
 delete prefs.pythonPath; // where Python is, on this PC
 delete prefs.lastLessonName; // personal
+delete prefs.exportFast; // each person's choice
 for (const [key, slot] of Object.entries(SLOT)) {
   const it = prefs[key];
   if (!it || !it.path || !fs.existsSync(it.path)) { prefs[key] = null; continue; }

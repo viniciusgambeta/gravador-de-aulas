@@ -1,4 +1,4 @@
-# Transcreve uma aula com o faster-whisper (local), para o Gravador de Aulas.
+# Transcreve uma aula com o faster-whisper (local), para o Honk!.
 #
 #   python transcrever.py <audio> <saida.json> [modelo] [auto|cpu|cuda]
 #

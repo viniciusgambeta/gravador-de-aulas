@@ -15,24 +15,72 @@ const PKG = require('./package.json');
 // 'stable' is the installed app; a 'beta' build installs side by side with it
 // (own name, settings and temp files) and 'dev' is `npm start`.
 const CHANNEL = app.isPackaged ? (PKG.channel || 'stable') : 'dev';
-const STABLE_NAME = 'Gravador de Aulas';
+// Honk! was called "Gravador de Aulas" (its 2.0 test builds, "Gravador de
+// Aulas Beta"): what those left on this computer is taken over on the first run.
+const EARLIER_NAMES = ['Gravador de Aulas Beta', 'Gravador de Aulas'];
 const tmpPath = (name) => path.join(os.tmpdir(), CHANNEL === 'stable' ? name : `${name}-${CHANNEL}`);
 
 const MDE_DEFAULT_URL = 'https://wzdnpbinsxcbdosyaksz.supabase.co/functions/v1/lesson-upload-api';
 
-app.setAppUserModelId(`com.agenciadebolso.gravadordeaulas${CHANNEL === 'stable' ? '' : `.${CHANNEL}`}`);
+app.setAppUserModelId(`com.agenciadebolso.honk${CHANNEL === 'stable' ? '' : `.${CHANNEL}`}`);
 // The level meters and the audio mix must run before the user clicks anything.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 // Chromium's "window is covered" detection sometimes misfires (multi-monitor,
 // overlay windows) and drops the editor preview to ~1 fps.
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
-if (!app.requestSingleInstanceLock()) {
-  app.quit();
-}
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit();
 
 const ICON = path.join(__dirname, 'build', 'icon.png');
 const SETTINGS_FILE = () => path.join(app.getPath('userData'), 'settings.json');
+
+// First run under this name: start from what the earlier app left here
+// (layouts, intro and transition clips, logo, preferences, the MDE and OpenAI
+// keys, what the editor learned). Its folder is only read. The keys are
+// encrypted with a key Windows keeps in "Local State", so that file comes
+// along; this runs before Chromium opens it.
+function adoptEarlierData() {
+  const mine = app.getPath('userData');
+  if (fs.existsSync(path.join(mine, 'settings.json')) || fs.existsSync(path.join(mine, 'settings.json.bak'))) return false;
+  let roots = [];
+  if (CHANNEL === 'dev') roots = process.env.GRAVADOR_ADOPT_FROM ? [process.env.GRAVADOR_ADOPT_FROM] : [];
+  else roots = [...(CHANNEL === 'beta' ? ['Honk!'] : []), ...EARLIER_NAMES].map((n) => path.join(app.getPath('appData'), n));
+  for (const from of roots) {
+    const file = path.join(from, 'settings.json');
+    if (path.resolve(from) === path.resolve(mine) || !fs.existsSync(file)) continue;
+    try {
+      const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.mkdirSync(mine, { recursive: true });
+      let keys = false;
+      try {
+        fs.copyFileSync(path.join(from, 'Local State'), path.join(mine, 'Local State'));
+        keys = true;
+      } catch { /* no key file: the keys are typed in again */ }
+      if (!keys) {
+        delete s.mdeKeyEnc;
+        delete s.openaiKeyEnc;
+      }
+      for (const dir of ['intro', 'Local Storage']) {
+        try {
+          fs.cpSync(path.join(from, dir), path.join(mine, dir), { recursive: true, filter: (p) => path.basename(p) !== 'LOCK' });
+        } catch { /* not there */ }
+      }
+      const prefs = { ...(s.prefs || {}) };
+      for (const key of ['intro', 'introV', 'transition', 'transitionV', 'logo']) {
+        const it = prefs[key];
+        if (!it || !it.path || !it.path.startsWith(from + path.sep)) continue;
+        const dest = path.join(mine, path.relative(from, it.path));
+        const query = String(it.url || '').split('?')[1];
+        prefs[key] = { ...it, path: dest, url: pathToFileURL(dest).href + (query ? `?${query}` : '') };
+      }
+      fs.writeFileSync(path.join(mine, 'settings.json'), JSON.stringify({ ...s, prefs }, null, 2));
+      return true;
+    } catch { /* unreadable: the next one, or the bundled defaults */ }
+  }
+  return false;
+}
+if (gotLock) adoptEarlierData();
 
 let mainWin = null;
 let barWin = null;
@@ -46,23 +94,68 @@ let settingsTimer = null;
 
 function readSettings() {
   if (settingsCache) return settingsCache;
-  try {
-    settingsCache = JSON.parse(fs.readFileSync(SETTINGS_FILE(), 'utf8'));
-  } catch {
-    settingsCache = {};
+  const file = SETTINGS_FILE();
+  for (const f of [file, `${file}.bak`]) {
+    try {
+      const s = JSON.parse(fs.readFileSync(f, 'utf8'));
+      if (!s || typeof s !== 'object') throw new Error('empty');
+      settingsCache = s;
+      // settings that opened fine: what to go back to if the file is ever damaged
+      if (f === file) fsp.copyFile(file, `${file}.bak`).catch(() => {});
+      return settingsCache;
+    } catch { /* missing or damaged: the copy */ }
   }
+  settingsCache = {};
   return settingsCache;
 }
 
+// Written to a side file and swapped in: a crash or a power cut in the middle
+// can no longer leave half a settings file (layouts, keys and clips with it).
+let settingsWrite = Promise.resolve();
+let settingsClosed = false;
 function writeSettingsSoon() {
   clearTimeout(settingsTimer);
   settingsTimer = setTimeout(() => {
-    fsp.writeFile(SETTINGS_FILE(), JSON.stringify(settingsCache, null, 2)).catch(() => {});
+    settingsTimer = null;
+    const file = SETTINGS_FILE();
+    const data = JSON.stringify(settingsCache, null, 2);
+    settingsWrite = settingsWrite.catch(() => {}).then(async () => {
+      if (settingsClosed) return;
+      try {
+        await fsp.writeFile(`${file}.tmp`, data);
+        if (!settingsClosed) await fsp.rename(`${file}.tmp`, file);
+      } catch {
+        if (!settingsClosed) await fsp.writeFile(file, data).catch(() => {});
+      }
+    });
   }, 300);
 }
 
+// On the way out: what changed in the last moments is not lost.
+function flushSettings() {
+  settingsClosed = true;
+  if (!settingsTimer || !settingsCache) return;
+  clearTimeout(settingsTimer);
+  settingsTimer = null;
+  const file = SETTINGS_FILE();
+  const data = JSON.stringify(settingsCache, null, 2);
+  try {
+    fs.writeFileSync(`${file}.out`, data);
+    fs.renameSync(`${file}.out`, file);
+  } catch {
+    try { fs.writeFileSync(file, data); } catch { /* nothing more to try */ }
+  }
+}
+
+// Lessons recorded before the app was renamed stay where they are.
+let outDirDefault = null;
 function defaultOutDir() {
-  return path.join(app.getPath('videos'), 'Gravador de Aulas');
+  if (!outDirDefault) {
+    const videos = app.getPath('videos');
+    const earlier = path.join(videos, 'Gravador de Aulas');
+    outDirDefault = fs.existsSync(earlier) ? earlier : path.join(videos, 'Honk');
+  }
+  return outDirDefault;
 }
 
 // ---------------------------------------------------------------- windows
@@ -107,25 +200,52 @@ function createMainWindow() {
   });
 
   mainWin.on('close', (e) => {
-    if (!recording) return;
-    e.preventDefault();
-    const choice = dialog.showMessageBoxSync(mainWin, {
-      type: 'warning',
-      buttons: ['Parar e salvar', 'Continuar gravando'],
-      defaultId: 0,
-      cancelId: 1,
-      title: 'Gravação em andamento',
-      message: 'Uma gravação está em andamento.',
-      detail: 'Deseja parar e salvar o vídeo antes de sair?',
-    });
-    if (choice === 0) {
-      quitAfterFinish = true;
-      sendMain('hotkey', 'stop');
+    if (recording) {
+      e.preventDefault();
+      const choice = dialog.showMessageBoxSync(mainWin, {
+        type: 'warning',
+        buttons: ['Parar e salvar', 'Continuar gravando'],
+        defaultId: 0,
+        cancelId: 1,
+        title: 'Gravação em andamento',
+        message: 'Uma gravação está em andamento.',
+        detail: 'Deseja parar e salvar o vídeo antes de sair?',
+      });
+      if (choice === 0) {
+        quitAfterFinish = true;
+        sendMain('hotkey', 'stop');
+      }
+      return;
+    }
+    // An export under way would be thrown away (and used to keep running, hidden).
+    if (exportRun) {
+      e.preventDefault();
+      const choice = dialog.showMessageBoxSync(mainWin, {
+        type: 'warning',
+        buttons: ['Continuar exportando', 'Cancelar a exportação e sair'],
+        defaultId: 0,
+        cancelId: 0,
+        title: 'Exportação em andamento',
+        message: 'Um vídeo está sendo exportado.',
+        detail: 'Se sair agora, a exportação é cancelada. A gravação e os cortes continuam salvos: dá para exportar de novo depois.',
+      });
+      if (choice === 1) {
+        const running = exportRun;
+        exportCancelled = true;
+        for (const proc of exportProcs) proc.kill();
+        // once its unfinished files are cleared away
+        running.catch(() => {}).finally(() => { if (mainWin && !mainWin.isDestroyed()) mainWin.destroy(); });
+      }
     }
   });
 
   mainWin.on('focus', syncShortcuts);
   mainWin.on('blur', syncShortcuts);
+  // Minimized with nothing being recorded, the studio lets go of the camera,
+  // the microphone and the screen capture (the page decides when).
+  mainWin.on('minimize', () => sendMain('ui:away', true));
+  mainWin.on('restore', () => sendMain('ui:away', false));
+  mainWin.on('show', () => sendMain('ui:away', false));
 
   mainWin.on('closed', () => {
     mainWin = null;
@@ -289,9 +409,21 @@ function ffmpegPath() {
   return 'ffmpeg';
 }
 
+// Every ffmpeg started here is kept track of: none is left running (hidden,
+// using the processor) after the app closes.
+const liveProcs = new Set();
+function startFfmpeg(args) {
+  const proc = spawn(ffmpegPath(), args, { windowsHide: true });
+  liveProcs.add(proc);
+  const gone = () => liveProcs.delete(proc);
+  proc.once('close', gone);
+  proc.once('error', gone);
+  return proc;
+}
+
 function runFfmpeg(args, { low = false } = {}) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(ffmpegPath(), args, { windowsHide: true });
+    const proc = startFfmpeg(args);
     // Background jobs (previews, thumbnails) must never slow down a recording.
     if (low) try { os.setPriority(proc.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* exited */ }
     let err = '';
@@ -313,12 +445,13 @@ function closeStream(stream) {
 const createdFiles = new Set();
 const exportProcs = new Set();
 let exportCancelled = false;
+let exportRun = null; // the export under way, if any
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|bmp)$/i;
 
 function probe(file) {
   return new Promise((resolve) => {
-    const proc = spawn(ffmpegPath(), ['-hide_banner', '-i', file], { windowsHide: true });
+    const proc = startFfmpeg(['-hide_banner', '-i', file]);
     let err = '';
     proc.stderr.on('data', (d) => { err += d.toString(); });
     proc.on('error', () => resolve({ duration: 0, hasAudio: false, hasVideo: false }));
@@ -383,18 +516,24 @@ function once(key, fn) {
   return jobs.get(key);
 }
 
-// kind: 'onda' (loudness) or 'timbre'; both come from the same pass.
+// kind: 'onda' (loudness: the waveform and the pauses) or 'timbre' (the
+// voice's fingerprint, for the hesitation finder). Opening a lesson only needs
+// the loudness, which is quick to read; the fingerprint costs many times as
+// much and is made the first time hesitations are looked for.
 async function cachedAudio(file, kind) {
   const out = { onda: await cacheEntry('onda', file, '.f32'), timbre: await cacheEntry('timbre', file, '.f32') };
   if (fs.existsSync(out[kind])) {
     const b = await fsp.readFile(out[kind]);
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.length);
   }
-  const res = await once(out.onda, async () => {
-    const { rms, timbre } = await waveform(file);
+  const full = kind === 'timbre';
+  const res = await once(`${out.onda}|${full}`, async () => {
+    const { rms, timbre } = await waveform(file, full);
     for (const [k, buf] of [['onda', rms], ['timbre', timbre]]) {
-      await fsp.writeFile(`${out[k]}.part`, Buffer.from(buf));
-      await fsp.rename(`${out[k]}.part`, out[k]);
+      if (!buf || (k !== kind && fs.existsSync(out[k]))) continue;
+      const part = `${out[k]}.${full ? 'b' : 'a'}.part`;
+      await fsp.writeFile(part, Buffer.from(buf));
+      await fsp.rename(part, out[k]);
     }
     return { onda: rms, timbre };
   });
@@ -508,12 +647,12 @@ const TIMBRE = (() => {
 })();
 
 // One pass over the audio (mono, 16 kHz) in 20 ms steps: loudness (RMS) for
-// the waveform and pause detection, and the timbre fingerprint used to find
-// hesitations ("ééé", "ããã") that sound like an example.
-function waveform(file) {
+// the waveform and pause detection and, when asked for, the timbre
+// fingerprint used to find hesitations ("ééé", "ããã").
+function waveform(file, withTimbre = true) {
   return new Promise((resolve, reject) => {
     const BIN = 320; // 20 ms at 16 kHz: high enough to "hear" sibilants like a final "s"
-    const proc = spawn(ffmpegPath(), ['-v', 'error', '-i', file, '-vn', '-ac', '1', '-ar', '16000', '-f', 'f32le', 'pipe:1'], { windowsHide: true });
+    const proc = startFfmpeg(['-v', 'error', '-i', file, '-vn', '-ac', '1', '-ar', '16000', '-f', 'f32le', 'pipe:1']);
     const rms = [];
     const timbre = [];
     const block = new Float32Array(BIN);
@@ -524,25 +663,119 @@ function waveform(file) {
       let acc = 0;
       for (let i = 0; i < len; i++) acc += block[i] * block[i];
       rms.push(Math.sqrt(acc / len));
+      if (!withTimbre) return;
       if (len < BIN) block.fill(0, len);
       TIMBRE(block, 0, fp, 0);
       timbre.push(...fp);
     };
     proc.stdout.on('data', (chunk) => {
       const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk;
-      const usable = buf.length - (buf.length % 4);
-      for (let i = 0; i < usable; i += 4) {
-        block[n++] = buf.readFloatLE(i);
+      const count = buf.length >> 2;
+      // the samples, copied onto a 4-byte boundary so they are read as floats at once
+      const f = new Float32Array(count);
+      new Uint8Array(f.buffer).set(buf.subarray(0, count * 4));
+      for (let i = 0; i < count; i++) {
+        block[n++] = f[i];
         if (n === BIN) { flush(BIN); n = 0; }
       }
-      rest = buf.subarray(usable);
+      rest = buf.subarray(count * 4);
     });
     proc.on('error', reject);
     proc.on('close', () => {
       if (n) flush(n);
-      resolve({ rms: new Float32Array(rms).buffer, timbre: new Float32Array(timbre).buffer });
+      resolve({ rms: new Float32Array(rms).buffer, timbre: withTimbre ? new Float32Array(timbre).buffer : null });
     });
   });
+}
+
+// Lip-sync calibration. The person claps a few times in front of the camera:
+// each clap is a sharp click in the audio and, on video, the frame where the
+// hands meet (the motion stops at once). The median gap between the two is
+// the camera's delay exactly as it ends up in a recorded file.
+async function measureSync(file) {
+  const W = 64;
+  const H = 36;
+  const SR = 8000;
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'gravador-sync-'));
+  const aFile = path.join(dir, 'a.f32');
+  const vFile = path.join(dir, 'v.gray');
+  try {
+    // Both outputs share the file's timeline: the audio is padded to start at 0,
+    // and showinfo prints each frame's time on that same clock.
+    const log = await new Promise((resolve, reject) => {
+      const proc = startFfmpeg(['-hide_banner', '-y', '-i', file,
+        '-map', '0:a:0', '-af', `aresample=${SR}:async=1:first_pts=0`, '-ac', '1', '-f', 'f32le', aFile,
+        '-map', '0:v:0', '-vf', `scale=${W}:${H},format=gray,showinfo`, '-fps_mode', 'passthrough', '-f', 'rawvideo', vFile,
+      ]);
+      let err = '';
+      proc.stderr.on('data', (d) => { err += d.toString(); });
+      proc.on('error', reject);
+      proc.on('close', (code) => (code === 0 ? resolve(err) : reject(new Error(lastLines(err)))));
+    });
+    const pts = [...log.matchAll(/pts_time:\s*(-?[\d.]+)/g)].map((x) => Number(x[1]));
+    const aBuf = await fsp.readFile(aFile);
+    const a = new Float32Array(aBuf.buffer.slice(aBuf.byteOffset, aBuf.byteOffset + aBuf.length - (aBuf.length % 4)));
+    const v = await fsp.readFile(vFile);
+    const px = W * H;
+    const n = Math.min(pts.length, Math.floor(v.length / px));
+    if (n < 30 || a.length < SR) throw new Error('A gravação de teste ficou curta demais.');
+
+    // Claps: 5 ms blocks far louder than the background and than what came just before.
+    const B = SR / 200;
+    const peaks = [];
+    for (let i = 0; i + B <= a.length; i += B) {
+      let top = 0;
+      for (let j = i; j < i + B; j++) top = Math.max(top, Math.abs(a[j]));
+      peaks.push(top);
+    }
+    const sorted = [...peaks].sort((x, y) => x - y);
+    const floor = sorted[Math.floor(sorted.length / 2)];
+    const top = sorted[sorted.length - 1];
+    if (top < 0.05 || top < floor * 8) throw new Error('Não ouvi as palmas. Bata palmas mais forte, perto do microfone.');
+    const claps = [];
+    const order = peaks.map((_, i) => i).filter((i) => peaks[i] >= Math.max(top * 0.3, floor * 8)).sort((x, y) => peaks[y] - peaks[x]);
+    for (const i of order) {
+      if (claps.some((c) => Math.abs(c - i * B) < SR * 0.3)) continue;
+      const p = peaks[i];
+      let on = Math.max(0, i * B - SR * 0.03);
+      while (on < i * B + B && Math.abs(a[on]) < p * 0.3) on++;
+      let pre = 0;
+      const p0 = Math.max(0, on - SR * 0.06);
+      const p1 = Math.max(p0 + 1, on - SR * 0.01);
+      for (let j = p0; j < p1; j++) pre += Math.abs(a[j]);
+      if (p > (pre / (p1 - p0)) * 8) claps.push(on); // a clap starts out of (near) silence; speech does not
+    }
+
+    // Motion: mean change from one frame to the next.
+    const E = new Float64Array(n);
+    for (let k = 1; k < n; k++) {
+      let s = 0;
+      for (let j = 0, o = k * px, q = o - px; j < px; j++) s += Math.abs(v[o + j] - v[q + j]);
+      E[k] = s / px;
+    }
+    // For each clap, the frame after which the motion stops most sharply is
+    // the first one showing the hands together; they met half a frame earlier.
+    const gaps = [];
+    for (const on of claps) {
+      const ta = on / SR;
+      let best = -1;
+      let drop = 0;
+      for (let k = 1; k < n - 1; k++) {
+        if (pts[k] < ta - 0.03 || pts[k] > ta + 0.45) continue;
+        const d = E[k] - E[k + 1];
+        if (d > drop) { drop = d; best = k; }
+      }
+      if (best > 0 && drop > 1.5) gaps.push(pts[best] - (pts[best] - pts[best - 1]) / 2 - ta);
+    }
+    gaps.sort((x, y) => x - y);
+    const med = gaps[Math.floor(gaps.length / 2)];
+    const agree = gaps.filter((g) => Math.abs(g - med) < 0.06);
+    if (agree.length < 2) throw new Error('Não consegui ver as palmas na câmera. Deixe as mãos bem visíveis e bata palmas devagar, com pausas.');
+    const ms = Math.round((agree.reduce((s, g) => s + g, 0) / agree.length) * 1000);
+    return { ms: Math.max(0, ms), claps: agree.length };
+  } finally {
+    fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 // Blur boxes: when does what is inside a box of the picture show up, and when
@@ -565,10 +798,10 @@ async function regionSpan({ file, preview, t, rect, duration }) {
   const crop = `crop=max(2\\,iw*${f(rect.w)}):max(2\\,ih*${f(rect.h)}):iw*${f(rect.x)}:ih*${f(rect.y)}`;
   // The box, small and gray, RATE times a second from `from` for `len` s.
   const grab = (from, len) => new Promise((resolve, reject) => {
-    const proc = spawn(ffmpegPath(), [
+    const proc = startFfmpeg([
       '-v', 'error', ...(light ? ['-skip_frame', 'nokey'] : []), '-ss', from.toFixed(3), '-i', src, '-t', len.toFixed(3), '-an',
       '-vf', `fps=${RATE},${crop},scale=${CW}:${CH}:flags=area,format=gray`, '-f', 'rawvideo', 'pipe:1',
-    ], { windowsHide: true });
+    ]);
     const chunks = [];
     let err = '';
     proc.stdout.on('data', (d) => chunks.push(d));
@@ -647,7 +880,7 @@ function lastLines(text, n = 6) {
 // Runs ffmpeg reporting progress (0..1) from `-progress pipe:1`.
 function ffmpegRun(args, { total, onProgress } = {}) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(ffmpegPath(), args, { windowsHide: true });
+    const proc = startFfmpeg(args);
     exportProcs.add(proc);
     // Below normal: a recording (or anything else) always comes first; with
     // nothing else running it gets the whole CPU anyway.
@@ -725,9 +958,34 @@ const projectWrites = new Map();
 async function writeProject(folder, patch) {
   const prev = projectWrites.get(folder) || Promise.resolve();
   const run = prev.catch(() => {}).then(async () => {
-    const cur = (await readProject(folder)) || {};
+    const file = path.join(folder, 'projeto.json');
+    // What is there now. A file held for a moment by something else (a sync,
+    // an antivirus) is waited for: writing over what could not be read would
+    // wipe the lesson's cuts, marks and name.
+    let cur = {};
+    for (let i = 0; ; i++) {
+      try {
+        cur = JSON.parse(await fsp.readFile(file, 'utf8')) || {};
+        break;
+      } catch (err) {
+        if (err.code === 'ENOENT') break;
+        if (i >= 5) {
+          if (err instanceof SyntaxError) break; // damaged beyond reading: start it again
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
     const next = { ...cur, ...patch };
-    await fsp.writeFile(path.join(folder, 'projeto.json'), JSON.stringify(next, null, 2));
+    const data = JSON.stringify(next, null, 2);
+    // to a side file, then swapped in: a crash cannot leave half a project
+    try {
+      await fsp.writeFile(`${file}.tmp`, data);
+      await fsp.rename(`${file}.tmp`, file);
+    } catch {
+      await fsp.writeFile(file, data);
+      fsp.rm(`${file}.tmp`, { force: true }).catch(() => {});
+    }
     return next;
   });
   projectWrites.set(folder, run);
@@ -769,6 +1027,8 @@ function clipInputs(inputs, clip, fps, duration, nextIndex) {
 async function runExport(job) {
   const fps = job.fps || 30;
   const crf = job.crf || 26;
+  // How hard x264 works for the same picture quality: more time, smaller file.
+  const preset = { small: 'slow', balanced: 'medium', fast: 'veryfast' }[job.speed] || 'slow';
   const W = job.width || 1920;
   const H = job.height || 1080;
   const ns = Math.round(48000 / fps);
@@ -967,7 +1227,7 @@ async function runExport(job) {
         ...vInputs,
         '-filter_complex_script', fv,
         '-map', '[v]', '-an',
-        ...videoArgs('slow', crf),
+        ...videoArgs(preset, crf),
         vFile,
       ], { total, onProgress: (pct) => send('video', pct) });
     };
@@ -1079,7 +1339,7 @@ async function runExport(job) {
         '-i', t.source,
         '-filter_complex_script', ft,
         '-map', '[v]', '-map', '[a]',
-        ...videoArgs('medium', Math.max(16, crf - 2)),
+        ...videoArgs(preset === 'veryfast' ? 'veryfast' : 'medium', Math.max(16, crf - 2)),
         ...audioArgs,
         '-movflags', '+faststart',
         tp,
@@ -1140,11 +1400,25 @@ async function runExport(job) {
 
 // ---------------------------------------------------------------- gallery
 
-const durationCache = new Map();
-async function cachedDuration(file, mtimeMs) {
-  const key = `${file}|${mtimeMs}`;
-  if (!durationCache.has(key)) durationCache.set(key, (await probe(file)).duration);
-  return durationCache.get(key);
+// A loose video file is probed once (until it changes), not on every look at the gallery.
+const probeCache = new Map();
+function probeOnce(file, stat) {
+  const key = `${file}|${stat.size}|${stat.mtimeMs}`;
+  if (!probeCache.has(key)) probeCache.set(key, probe(file));
+  return probeCache.get(key);
+}
+
+// Like Promise.all over a list, a few at a time.
+async function mapLimit(list, limit, fn) {
+  const out = new Array(list.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, list.length) }, async () => {
+    while (next < list.length) {
+      const i = next++;
+      out[i] = await fn(list[i], i);
+    }
+  }));
+  return out;
 }
 
 async function thumbFor(video, folder, mtimeMs) {
@@ -1248,7 +1522,7 @@ async function galleryItemFromFolder(folder) {
 
 async function galleryItemFromFile(file, st, folder = null) {
   const stat = st || (await fsp.stat(file));
-  const info = await probe(file);
+  const info = await probeOnce(file, stat);
   const base = path.basename(file, path.extname(file));
   return {
     edit: {
@@ -1295,18 +1569,14 @@ async function listGallery(dir) {
   } catch {
     return [];
   }
-  const items = [];
-  for (const e of entries) {
+  const items = (await mapLimit(entries, 6, async (e) => {
     const full = path.join(dir, e.name);
     try {
-      if (e.isDirectory()) {
-        const it = await galleryItemFromFolder(full);
-        if (it) items.push(it);
-      } else if (e.isFile() && isVideo(e.name)) {
-        items.push(await galleryItemFromFile(full));
-      }
+      if (e.isDirectory()) return await galleryItemFromFolder(full);
+      if (e.isFile() && isVideo(e.name)) return await galleryItemFromFile(full);
     } catch { /* unreadable entry: skip */ }
-  }
+    return null;
+  })).filter(Boolean);
   items.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   return items;
 }
@@ -1368,6 +1638,142 @@ function snapRes(v, list) {
 }
 
 // ---------------------------------------------------------------- IPC
+
+// ---------------------------------------------------------------- takes -> lesson
+
+const TAKE_FILE = { main: 'final', camera: 'camera', screen: 'tela', preview: 'previa', zoomsrc: 'tela-zoom' };
+
+// Turns each raw (fragmented) take into a regular, seekable MP4, the
+// "originals" the editor works on, and writes the lesson's project file.
+// Nothing is re-encoded, and the takes are prepared at the same time.
+// keepRaw: the raw takes are left where they are (a recording being recovered).
+async function finalizeTakes({ folder, title, takes, mime, meta = {}, keepRaw = false, createdAt = null }) {
+  const isH264 = /avc1|h264/i.test(mime);
+  const isAac = /mp4a/i.test(mime);
+  const warnings = [];
+  const done = {};
+  await Promise.all(Object.entries(takes).map(async ([key, s]) => {
+    if (!fs.existsSync(s.tempPath) || fs.statSync(s.tempPath).size === 0) {
+      if (!keepRaw) await fsp.rm(s.tempPath, { force: true });
+      return;
+    }
+    const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', s.tempPath];
+    args.push(...(isH264 ? ['-c:v', 'copy'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p']));
+    args.push(...(isAac ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k']));
+    args.push('-movflags', '+faststart', s.path);
+    try {
+      await runFfmpeg(args, { low: keepRaw });
+      if (!keepRaw) await fsp.rm(s.tempPath, { force: true });
+      done[key] = s.path;
+    } catch (err) {
+      if (key === 'preview' || key === 'zoomsrc') { // only a convenience
+        await fsp.rm(s.path, { force: true }).catch(() => {});
+        if (!keepRaw) await fsp.rm(s.tempPath, { force: true });
+        return;
+      }
+      warnings.push(`Não foi possível preparar um dos arquivos; a gravação bruta foi mantida. (${String(err.message).slice(0, 200)})`);
+      done[key] = s.tempPath;
+    }
+  }));
+  if (!done.main) throw new Error('A gravação ficou vazia.');
+  const info = await probe(done.main);
+  const rel = (f) => (f ? path.relative(folder, f) : null);
+  await writeProject(folder, {
+    version: 1,
+    title,
+    createdAt: createdAt || new Date().toISOString(),
+    orientation: meta.orientation || (info.height > info.width ? 'v' : 'h'),
+    width: meta.width || info.width,
+    height: meta.height || info.height,
+    fps: meta.fps || 30,
+    duration: info.duration,
+    stereo: !!meta.stereo,
+    screenCrop: meta.screenCrop || null,
+    hasAudio: info.hasAudio,
+    syncMs: meta.syncMs || 0, // camera delay already compensated while recording
+    audioDelay: 0,
+    originals: { main: rel(done.main), camera: rel(done.camera), screen: rel(done.screen), preview: rel(done.preview), zoomsrc: rel(done.zoomsrc) },
+    exports: null,
+    removed: [],
+    markers: meta.markers || [],
+    transMarks: meta.transMarks || [], // transitions marked while recording (the editor puts them in)
+    // zooms marked while recording, and which layout was on when (to zoom
+    // only the screen part of the picture)
+    zooms: meta.zooms || [],
+    scenes: meta.scenes || null,
+  });
+  return { done, info, warnings };
+}
+
+// What is known about the recording under way, kept beside its takes: if the
+// app or the computer goes down, the lesson is put together from them on the
+// next start (recoverRecordings), with its name, marks and zooms.
+function saveRecNote(r) {
+  fsp.writeFile(path.join(r.folder, 'gravando.json'), JSON.stringify({ title: r.title, ...r.note })).catch(() => {});
+}
+
+// A recording cut short (the app closed by force, the computer went down)
+// leaves its raw takes in the lesson's folder and no project file. They are
+// made into a lesson like any other; the raw takes stay untouched.
+async function recoverRecordings() {
+  const dir = (readSettings().prefs || {}).outDir || defaultOutDir();
+  const found = [];
+  for (const e of await fsp.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (!e.isDirectory()) continue;
+    const folder = path.join(dir, e.name);
+    const originalsDir = path.join(folder, 'originais');
+    if ((rec && rec.folder === folder) || fs.existsSync(path.join(folder, 'projeto.json')) || !fs.existsSync(originalsDir)) continue;
+    const names = await fsp.readdir(originalsDir).catch(() => []);
+    const takes = {};
+    for (const [key, base] of Object.entries(TAKE_FILE)) {
+      const raw = names.find((n) => n.startsWith(`${base} (gravando).`));
+      if (raw) takes[key] = { tempPath: path.join(originalsDir, raw), path: path.join(originalsDir, `${base}.mp4`) };
+    }
+    if (!takes.main) continue;
+    const st = await fsp.stat(takes.main.tempPath).catch(() => null);
+    // too small to be a lesson, or written to a moment ago (another copy of
+    // the app may be recording it right now): left alone
+    if (!st || st.size < 300000 || Date.now() - st.mtimeMs < 5 * 60000) continue;
+    let note = {};
+    try { note = JSON.parse(await fsp.readFile(path.join(folder, 'gravando.json'), 'utf8')) || {}; } catch { /* an older recording: the folder's name tells */ }
+    const ext = path.extname(takes.main.tempPath).toLowerCase();
+    const mime = note.mime || (ext === '.mp4' ? 'video/mp4;codecs=avc1,mp4a.40.2' : ext === '.mkv' ? 'video/x-matroska;codecs=avc1,opus' : 'video/webm');
+    const title = safeName(note.title || '') || e.name.replace(/\s-\s\d{4}-\d{2}-\d{2} \d{2}h\d{2}(?: \(\d+\))?$/, '') || e.name;
+    try {
+      await finalizeTakes({ folder, title, takes, mime, meta: note.meta || {}, keepRaw: true, createdAt: st.birthtime.toISOString() });
+      fsp.rm(path.join(folder, 'gravando.json'), { force: true }).catch(() => {});
+      if ((readSettings().prefs || {}).transcribeAuto !== false) transcriber.enqueue(folder);
+      found.push({ folder, title });
+    } catch { /* nothing usable in it */ }
+  }
+  if (found.length) sendMain('rec:recovered', found);
+  return found;
+}
+
+// What an export or a calibration cut short left behind: its work folder in
+// the temporary files (it can hold a whole video) and the unfinished video in
+// the lesson's folder. Only what has not been touched for half a day.
+async function sweepLeftovers() {
+  const old = Date.now() - 12 * 3600e3;
+  const stale = async (p) => {
+    const st = await fsp.stat(p).catch(() => null);
+    return !!st && st.mtimeMs < old;
+  };
+  for (const n of await fsp.readdir(os.tmpdir()).catch(() => [])) {
+    if (!/^gravador-[A-Za-z0-9]{6}$/.test(n) && !/^gravador-sync-/.test(n)) continue;
+    const p = path.join(os.tmpdir(), n);
+    if (await stale(p)) await fsp.rm(p, { recursive: true, force: true }).catch(() => {});
+  }
+  const dir = (readSettings().prefs || {}).outDir || defaultOutDir();
+  for (const e of await fsp.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (!e.isDirectory()) continue;
+    for (const n of await fsp.readdir(path.join(dir, e.name)).catch(() => [])) {
+      if (!/ \(exportando\)\.mp4$/i.test(n)) continue;
+      const p = path.join(dir, e.name, n);
+      if (await stale(p)) await shell.trashItem(p).catch(() => {});
+    }
+  }
+}
 
 // ---------------------------------------------------------------- recording helpers
 
@@ -1528,39 +1934,8 @@ function defaultsDir() {
   return app.isPackaged ? path.join(process.resourcesPath, 'defaults') : path.join(__dirname, 'build', 'defaults');
 }
 
-// The beta starts from the installed app's current settings (layouts, intro,
-// transition, logo). The installed app's folder is only read, never written.
-async function importStableSettings() {
-  if (CHANNEL !== 'beta' || fs.existsSync(SETTINGS_FILE())) return false;
-  const stableDir = path.join(app.getPath('appData'), STABLE_NAME);
-  const file = path.join(stableDir, 'settings.json');
-  if (!fs.existsSync(file)) return false;
-  try {
-    const s = JSON.parse(await fsp.readFile(file, 'utf8'));
-    delete s.mdeKeyEnc; // encrypted for the installed app only: the key is entered again
-    delete s.openaiKeyEnc;
-    const mine = app.getPath('userData');
-    const introDir = path.join(stableDir, 'intro');
-    if (fs.existsSync(introDir)) await fsp.cp(introDir, path.join(mine, 'intro'), { recursive: true });
-    const prefs = { ...(s.prefs || {}) };
-    for (const key of ['intro', 'introV', 'transition', 'transitionV', 'logo']) {
-      const it = prefs[key];
-      if (!it || !it.path || !it.path.startsWith(stableDir)) continue;
-      const dest = path.join(mine, path.relative(stableDir, it.path));
-      const query = String(it.url || '').split('?')[1];
-      prefs[key] = { ...it, path: dest, url: pathToFileURL(dest).href + (query ? `?${query}` : '') };
-    }
-    settingsCache = { ...s, prefs };
-    await fsp.mkdir(mine, { recursive: true });
-    await fsp.writeFile(SETTINGS_FILE(), JSON.stringify(settingsCache, null, 2));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function applyBundledDefaults() {
-  if (fs.existsSync(SETTINGS_FILE())) return;
+  if (fs.existsSync(SETTINGS_FILE()) || fs.existsSync(`${SETTINGS_FILE()}.bak`)) return;
   const dir = defaultsDir();
   const file = path.join(dir, 'settings.json');
   if (!fs.existsSync(file)) return;
@@ -1731,7 +2106,9 @@ function registerMdeIpc() {
     const latest = String(rel.tag_name || '').replace(/^v/, '');
     const num = (v) => v.split(/[.-]/).slice(0, 3).map((x) => Number(x) || 0);
     const [a, b] = [num(latest), num(app.getVersion())];
-    const newer = a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+    let newer = a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+    // 2.0.0 comes after 2.0.0-beta.N
+    if (!newer && app.getVersion().includes('-') && !latest.includes('-')) newer = 1;
     return { version: latest, url: rel.html_url, newer: newer > 0 };
   });
   ipcMain.handle('app:openRelease', (_e, url) => {
@@ -1744,6 +2121,7 @@ function registerIpc() {
   registerTranscribeIpc();
   registerExtrasIpc();
   ipcMain.handle('app:info', () => ({
+    name: PKG.productName,
     version: app.getVersion(),
     channel: CHANNEL,
     test: CHANNEL === 'dev' && !!process.env.GRAVADOR_OFFSCREEN,
@@ -1759,7 +2137,7 @@ function registerIpc() {
 
   ipcMain.handle('sources:list', async () => {
     const own = new Set(
-      [mainWin, barWin].filter((w) => w && !w.isDestroyed()).map((w) => w.getMediaSourceId()),
+      [mainWin, barWin, scriptWin, zoomWin, regionWin].filter((w) => w && !w.isDestroyed()).map((w) => w.getMediaSourceId()),
     );
     const sources = await desktopCapturer.getSources({
       types: ['screen', 'window'],
@@ -1832,13 +2210,14 @@ function registerIpc() {
     await fsp.mkdir(originalsDir, { recursive: true });
     const streams = {};
     for (const key of ['main', ...tracks]) {
-      const name = { main: 'final', camera: 'camera', screen: 'tela', preview: 'previa', zoomsrc: 'tela-zoom' }[key];
+      const name = TAKE_FILE[key];
       const tempPath = path.join(originalsDir, `${name} (gravando)${ext}`);
       const ws = fs.createWriteStream(tempPath);
       ws.on('error', (err) => sendMain('rec:error', err.message));
       streams[key] = { tempPath, path: path.join(originalsDir, `${name}.mp4`), ws };
     }
-    rec = { folder, originalsDir, base, title: name || base, streams };
+    rec = { folder, originalsDir, base, title: name || base, streams, note: {}, noteTimer: null };
+    saveRecNote(rec);
     return { folder, base, freeGB };
   });
 
@@ -1852,73 +2231,34 @@ function registerIpc() {
     });
   });
 
+  // The page tells what it knows about the recording as it goes (marks, zooms, layouts).
+  ipcMain.on('rec:note', (_e, note) => {
+    if (!rec) return;
+    const r = rec;
+    r.note = note && typeof note === 'object' ? note : {};
+    clearTimeout(r.noteTimer);
+    r.noteTimer = setTimeout(() => { if (rec === r) saveRecNote(r); }, 400);
+  });
+
   ipcMain.handle('rec:discard', async () => {
     if (!rec) return true;
     const { streams, folder } = rec;
+    clearTimeout(rec.noteTimer);
     rec = null;
     for (const s of Object.values(streams)) await closeStream(s.ws);
     await fsp.rm(folder, { recursive: true, force: true });
     return true;
   });
 
-  // Turns each raw (fragmented) take into a regular, seekable MP4 — the
-  // "originals" the editor works on. Nothing is re-encoded, so it is quick.
   ipcMain.handle('rec:finish', async (_e, { mime, meta = {} }) => {
     if (!rec) throw new Error('Nenhuma gravação ativa.');
     const { streams, folder, title } = rec;
+    clearTimeout(rec.noteTimer);
     rec = null;
-    const isH264 = /avc1|h264/i.test(mime);
-    const isAac = /mp4a/i.test(mime);
-    const warnings = [];
-    const done = {};
-    for (const [key, s] of Object.entries(streams)) {
-      await closeStream(s.ws);
-      if (!fs.existsSync(s.tempPath) || fs.statSync(s.tempPath).size === 0) {
-        await fsp.rm(s.tempPath, { force: true });
-        continue;
-      }
-      const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', s.tempPath];
-      args.push(...(isH264 ? ['-c:v', 'copy'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p']));
-      args.push(...(isAac ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k']));
-      args.push('-movflags', '+faststart', s.path);
-      try {
-        await runFfmpeg(args);
-        await fsp.rm(s.tempPath, { force: true });
-        done[key] = s.path;
-      } catch (err) {
-        if (key === 'preview' || key === 'zoomsrc') { await fsp.rm(s.tempPath, { force: true }); continue; } // only a convenience
-        warnings.push(`Não foi possível preparar um dos arquivos; a gravação bruta foi mantida. (${String(err.message).slice(0, 200)})`);
-        done[key] = s.tempPath;
-      }
-      createdFiles.add(done[key]);
-    }
-    if (!done.main) throw new Error('A gravação ficou vazia.');
-    const info = await probe(done.main);
-    const rel = (f) => (f ? path.relative(folder, f) : null);
-    await writeProject(folder, {
-      version: 1,
-      title,
-      createdAt: new Date().toISOString(),
-      orientation: meta.orientation || 'h',
-      width: meta.width || info.width,
-      height: meta.height || info.height,
-      fps: meta.fps || 30,
-      duration: info.duration,
-      stereo: !!meta.stereo,
-      screenCrop: meta.screenCrop || null,
-      hasAudio: info.hasAudio,
-      syncMs: meta.syncMs || 0, // camera delay already compensated while recording
-      audioDelay: 0,
-      originals: { main: rel(done.main), camera: rel(done.camera), screen: rel(done.screen), preview: rel(done.preview), zoomsrc: rel(done.zoomsrc) },
-      exports: null,
-      removed: [],
-      markers: meta.markers || [],
-      transMarks: meta.transMarks || [], // transitions marked while recording (the editor puts them in)
-      // zooms marked while recording, and which layout was on when (to zoom
-      // only the screen part of the picture)
-      zooms: meta.zooms || [],
-      scenes: meta.scenes || null,
-    });
+    await Promise.all(Object.values(streams).map((s) => closeStream(s.ws)));
+    const { done, info, warnings } = await finalizeTakes({ folder, title, takes: streams, mime, meta });
+    for (const f of Object.values(done)) createdFiles.add(f);
+    fsp.rm(path.join(folder, 'gravando.json'), { force: true }).catch(() => {});
     if ((readSettings().prefs || {}).transcribeAuto !== false) transcriber.enqueue(folder);
     const stat = await fsp.stat(done.main);
     return {
@@ -2058,7 +2398,12 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('export:run', (_e, job) => runExport(job));
+  ipcMain.handle('export:run', (_e, job) => {
+    const running = runExport(job);
+    exportRun = running;
+    running.catch(() => {}).finally(() => { if (exportRun === running) exportRun = null; });
+    return running;
+  });
   ipcMain.handle('export:cancel', () => {
     exportCancelled = true;
     for (const proc of exportProcs) proc.kill();
@@ -2145,6 +2490,7 @@ function registerIpc() {
 // ---------------------------------------------------------------- app lifecycle
 
 app.whenReady().then(async () => {
+  if (!gotLock) return; // a second copy: the first one comes forward instead
   // Old editor previews are only a cache.
   fsp.rm(tmpPath('gravador-previas'), { recursive: true, force: true }).catch(() => {});
   setTimeout(() => trimCache().catch(() => {}), 8000);
@@ -2155,12 +2501,14 @@ app.whenReady().then(async () => {
     ['media', 'display-capture'].includes(permission)
   ));
 
-  if (!(await importStableSettings())) await applyBundledDefaults();
+  await applyBundledDefaults();
   registerIpc();
   createMainWindow();
   if (CHANNEL === 'stable') registerShortcuts();
   setTimeout(resumeMdeUploads, 4000); // pick up uploads interrupted by a restart
   setTimeout(resumeTranscriptions, 8000);
+  setTimeout(() => recoverRecordings().catch(() => {}), 6000);
+  setTimeout(() => sweepLeftovers().catch(() => {}), 25000);
 });
 
 app.on('second-instance', () => {
@@ -2170,6 +2518,12 @@ app.on('second-instance', () => {
   mainWin.focus();
 });
 
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+  flushSettings();
+  // nothing of ours keeps running hidden: ffmpeg (previews, an export) and the transcription
+  for (const proc of liveProcs) { try { proc.kill(); } catch { /* gone */ } }
+  try { transcriber.pause(); } catch { /* not started */ }
+});
 app.on('window-all-closed', () => app.quit());
 

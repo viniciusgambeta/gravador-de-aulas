@@ -68,6 +68,7 @@ export class Cutter {
     this.pop = $('#cut-pause-pop');
     this.syncPop = $('#cut-sync-pop');
     this.fillerPop = $('#cut-filler-pop');
+    this.keysPop = $('#cut-keys-pop');
     this.blurLayer = $('#cut-blurs');
     this.blurFlag = $('#cut-blur-flag');
     this.blurs = [];
@@ -109,6 +110,8 @@ export class Cutter {
     this.candidates = null;
     this.hover = null;
     this.drag = null;
+    this.dragPoint = null;
+    this.skip = null;
     this.t = 0;
     this.cur = 0;
     this.item = 0;
@@ -506,7 +509,7 @@ export class Cutter {
   // ---------------------------------------------------------------- edits (with undo)
 
   snapshot() {
-    return JSON.stringify({ removed: this.removed, inserts: this.inserts, blurs: this.blurs, zooms: this.zooms });
+    return JSON.stringify({ removed: this.removed, inserts: this.inserts, blurs: this.blurs, zooms: this.zooms, markers: this.markers });
   }
 
   pushHistory(snap) {
@@ -519,6 +522,7 @@ export class Cutter {
     const s = JSON.parse(json);
     this.removed = s.removed;
     this.inserts = s.inserts;
+    if (s.markers) this.markers = s.markers;
     this.blurs = s.blurs || [];
     if (!this.blurs.some((b) => b.id === this.blurSel)) this.blurSel = null;
     this.zooms = s.zooms || [];
@@ -741,10 +745,17 @@ export class Cutter {
     this.updatePop();
   }
 
+  toggleKeys() {
+    const open = this.keysPop.hidden;
+    this.closePops();
+    this.keysPop.hidden = !open;
+  }
+
   closePops() {
     this.pop.hidden = true;
     this.syncPop.hidden = true;
     this.fillerPop.hidden = true;
+    this.keysPop.hidden = true;
     this.candidates = null;
     this.requestDraw();
   }
@@ -795,8 +806,17 @@ export class Cutter {
   addMarker() {
     const src = this.srcOf(this.t);
     if (src == null) return;
-    this.markers = [...this.markers.filter((m) => Math.abs(m - src) > 0.3), src].sort((a, b) => a - b);
-    this.toast('Marca adicionada. N vai para a próxima.', 'ok', 1800);
+    // with the playhead on a mark (a few pixels either way), it comes off
+    const reach = Math.min(1.5, Math.max(0.3, 6 / this.pps));
+    const here = this.markers.filter((m) => Math.abs(m - src) <= reach);
+    this.pushHistory(this.snapshot());
+    if (here.length) {
+      this.markers = this.markers.filter((m) => !here.includes(m));
+      this.toast('Marca removida. Ctrl+Z desfaz.', 'ok', 1800);
+    } else {
+      this.markers = [...this.markers, src].sort((a, b) => a - b);
+      this.toast('Marca adicionada. N vai para a próxima; M em cima dela tira.', 'ok', 2400);
+    }
     this.saveSoon();
     this.renderAll();
   }
@@ -826,6 +846,32 @@ export class Cutter {
       if (o != null) items.push({ o, src: f });
     }
     return items.sort((x, y) => x.o - y.o);
+  }
+
+  // Arrow up / down: the previous / next cut or transition, to go over them
+  // one by one (Enter plays it from two seconds before).
+  gotoSeam(dir) {
+    if (!this.seams.length) {
+      this.toast('Ainda não há cortes nem transições para percorrer.', 'info', 3000);
+      return;
+    }
+    const cur = this.seams[this.focus];
+    const here = cur && Math.abs(cur.o - this.t) < 0.05 ? cur.o : this.t;
+    let i = -1;
+    if (dir > 0) i = this.seams.findIndex((s) => s.o > here + 0.01);
+    else for (let k = this.seams.length - 1; k >= 0 && i < 0; k--) if (this.seams[k].o < here - 0.01) i = k;
+    if (i < 0) return;
+    if (this.playing) this.pause();
+    this.sel = null;
+    this.setFxSel(null, null);
+    this.focus = i;
+    const o = this.seams[i].o;
+    if (!this.fitMode && (this.xOf(o) < 60 || this.xOf(o) > this.viewW - 60)) {
+      this.scroller.scrollLeft = Math.max(0, o * this.pps - this.viewW / 2);
+      this.onScroll();
+    }
+    this.seek(o);
+    this.renderAll();
   }
 
   // N / Shift+N: go to the next (previous) mark or hesitation and select it.
@@ -1106,12 +1152,43 @@ export class Cutter {
     this.watchFrames();
     clearInterval(this.timer);
     this.timer = setInterval(() => this.tick(), 40);
+    this.glide();
     this.renderPlay();
     this.renderZoomBox(); // the zoom shows as it will look, not its box
   }
 
+  // The playhead moves with the screen's refresh rate while playing (the 40 ms
+  // timer alone made it step along).
+  glide() {
+    if (this.gliding) return;
+    this.gliding = true;
+    const step = () => {
+      if (!this.playing || !this.isOpen) { this.gliding = false; return; }
+      const it = this.seq[this.item];
+      if (it && it.t === 's') this.t = it.o0 + clamp(this.active.currentTime - this.vOff - it.a, 0, it.b - it.a);
+      else if (it) this.t = it.o0 + clamp(this.clip.currentTime, 0, it.o1 - it.o0);
+      this.draw();
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  // P: hear how the cut will sound before making it. Plays from a little
+  // before the selection, jumps over it and stops a little after.
+  previewCut() {
+    if (!this.sel) {
+      this.toast('Selecione um trecho para ouvir como fica sem ele.', 'info', 3500);
+      return;
+    }
+    const { a, b } = this.sel;
+    this.seek(Math.max(0, a - 1.5));
+    this.play();
+    this.skip = { a, b, end: Math.min(this.outDur, b + 1.5) };
+  }
+
   pause() {
     this.stopReverse();
+    this.skip = null;
     this.playing = false;
     this.prerolled = null;
     clearInterval(this.timer);
@@ -1198,8 +1275,9 @@ export class Cutter {
     const cur = this.seq[this.item];
     const nx = this.seq[nextIdx];
     if (!nx) {
-      this.pause();
       this.t = this.outDur;
+      this.pause();
+      this.requestDraw(false);
       return;
     }
     if (nx.t === 's') {
@@ -1281,6 +1359,20 @@ export class Cutter {
       } else {
         this.t = it.o0 + this.clip.currentTime;
         if (this.clip.currentTime >= it.o1 - it.o0 - 0.03 || this.clip.ended) this.advance();
+      }
+    }
+    // hearing a cut before making it: over the selection, then a little more
+    if (this.skip && this.playing) {
+      const k = this.skip;
+      const inside = this.t >= k.a - 0.03 && this.t < k.b;
+      if (this.t >= k.end || (inside && k.end <= k.b)) {
+        this.pause();
+        this.seek(k.a);
+        return;
+      }
+      if (inside) {
+        this.seek(k.b);
+        return;
       }
     }
     const x = (this.t - this.viewStart) * this.pps;
@@ -1377,6 +1469,18 @@ export class Cutter {
     c.addEventListener('pointerup', (e) => this.up(e));
     c.addEventListener('pointercancel', (e) => this.up(e));
     c.addEventListener('pointerleave', () => { if (!this.drag) { this.hover = null; this.hoverBox.hidden = true; this.requestDraw(); } });
+    // double click: the whole piece between two cuts (a take), ready to remove
+    c.addEventListener('dblclick', (e) => {
+      const { x, y } = this.local(e);
+      if (!this.outDur || y < RULER || y > this.viewH || this.laneAt(y) || this.seamAt(x) >= 0) return;
+      const it = this.seq[this.itemIndexAt(this.tOf(x))];
+      if (!it || it.t !== 's') return;
+      if (this.playing) this.pause();
+      this.setFxSel(null, null);
+      this.sel = { a: it.o0, b: it.o1 };
+      this.focus = -1;
+      this.renderAll();
+    });
     c.addEventListener('wheel', (e) => {
       if (e.ctrlKey) {
         // many wheel events arrive per frame: zoom once per frame
@@ -1402,6 +1506,7 @@ export class Cutter {
       const act = e.target.closest('[data-act]')?.dataset.act;
       const seam = this.seams[this.focus];
       if (act === 'remove') this.removeSelection();
+      else if (act === 'preview') this.previewCut();
       else if (act === 'clear') { this.sel = null; this.renderAll(); }
       else if (act === 'restore') this.restoreSeam(seam);
       else if (act === 'transition' && seam) this.toggleTransition(seam);
@@ -1473,6 +1578,7 @@ export class Cutter {
     $('#cut-zoom-in').addEventListener('click', () => this.zoomAt(1.8, this.xOf(this.t)));
     $('#cut-zoom-out').addEventListener('click', () => this.zoomAt(1 / 1.8, this.xOf(this.t)));
     $('#cut-zoom-fit').addEventListener('click', () => this.setPps(this.fitPps(), 0));
+    $('#cut-keys').addEventListener('click', () => this.toggleKeys());
 
     $('#cut-export').addEventListener('click', () => this.exportNow());
     $('#cut-back').addEventListener('click', () => this.leave());
@@ -1507,10 +1613,18 @@ export class Cutter {
         if (this.playing) this.pause();
         this.drag = { mode: 'fxEdge', kind: lane.kind, id: hit.e.id, edge: hit.edge, before: this.snapshot(), moved: false };
         this.renderAll();
+      } else if (hit) {
+        // the bar itself: picked, and dragged to another moment
+        if (this.playing) this.pause();
+        this.selectFx(lane.kind, hit.e.id);
+        this.drag = {
+          mode: 'fxMove', kind: lane.kind, id: hit.e.id, grab: this.srcOf(this.snapOut(t)), orig: { a: hit.e.a, b: hit.e.b },
+          startX: x, before: this.snapshot(), moved: false,
+        };
       } else {
         this.drag = { mode: 'fxPick' };
-        if (hit) this.selectFx(lane.kind, hit.e.id);
-        else { this.setFxSel(null, null); this.renderAll(); }
+        this.setFxSel(null, null);
+        this.renderAll();
       }
     } else if (y < RULER) {
       this.drag = { mode: 'scrub' };
@@ -1537,12 +1651,37 @@ export class Cutter {
       const lane = ln ? this.fxHit(ln.kind, x) : null;
       const nearEdge = this.sel && y >= RULER && (Math.abs(x - this.xOf(this.sel.a)) < 7 || Math.abs(x - this.xOf(this.sel.b)) < 7);
       const nearSeam = y >= RULER && this.seamAt(x) >= 0;
-      this.scroller.style.cursor = lane ? (lane.edge ? 'ew-resize' : 'pointer') : y < RULER ? 'pointer' : nearEdge ? 'ew-resize' : nearSeam ? 'pointer' : 'text';
+      this.scroller.style.cursor = lane ? (lane.edge ? 'ew-resize' : 'grab') : y < RULER ? 'pointer' : nearEdge ? 'ew-resize' : nearSeam ? 'pointer' : 'text';
       this.requestDraw(false);
       return;
     }
+    this.dragPoint = { x, alt: e.altKey };
+    this.dragTo(x, e.altKey);
+    this.edgeScroll();
+  }
+
+  // Where a drag is now (called again while the timeline scrolls under a
+  // pointer held near its edge).
+  dragTo(x, alt) {
+    const d = this.drag;
+    if (!d) return;
+    const t = this.tOf(x);
     if (d.mode === 'scrub') {
       this.seek(t);
+    } else if (d.mode === 'fxMove') {
+      const b = this.fxList(d.kind).find((z) => z.id === d.id);
+      const src = this.srcOf(this.snapOut(t));
+      if (!b || src == null || d.grab == null) return;
+      if (!d.moved && Math.abs(x - d.startX) < 4) return;
+      d.moved = true;
+      const len = d.orig.b - d.orig.a;
+      b.a = clamp(d.orig.a + (src - d.grab), 0, Math.max(0, this.duration - len));
+      b.b = b.a + len;
+      this.renderBlurs();
+      this.renderZoom();
+      this.renderZoomBox();
+      this.renderBubble();
+      this.requestDraw();
     } else if (d.mode === 'fxEdge') {
       const b = this.fxList(d.kind).find((z) => z.id === d.id);
       const src = this.srcOf(this.snapOut(t));
@@ -1555,7 +1694,7 @@ export class Cutter {
       this.renderBubble();
       this.requestDraw();
     } else if (d.mode === 'edge') {
-      const v = e.altKey ? this.snapOut(t) : this.snapQuiet(t);
+      const v = alt ? this.snapOut(t) : this.snapQuiet(t);
       if (d.edge === 'a') this.sel.a = v;
       else this.sel.b = v;
       if (this.sel.a > this.sel.b) {
@@ -1566,7 +1705,7 @@ export class Cutter {
     } else if (d.mode === 'select') {
       if (!d.moved && Math.abs(x - d.startX) < 4) return;
       d.moved = true;
-      const v = e.altKey ? this.snapOut(t) : this.snapQuiet(t);
+      const v = alt ? this.snapOut(t) : this.snapQuiet(t);
       this.sel = { a: Math.min(d.anchor, v), b: Math.max(d.anchor, v) };
       this.focus = -1;
       if (this.playing) this.pause();
@@ -1575,13 +1714,47 @@ export class Cutter {
     }
   }
 
+  // Dragging to the edge of the visible part scrolls the timeline along, so a
+  // selection (or a bar, or the playhead) can go past what is on screen.
+  edgeScroll() {
+    const EDGE = 36;
+    const over = () => {
+      const p = this.dragPoint;
+      if (!this.drag || !p || this.fitMode) return 0;
+      return p.x < EDGE ? p.x - EDGE : p.x > this.viewW - EDGE ? p.x - (this.viewW - EDGE) : 0;
+    };
+    if (!over()) {
+      clearInterval(this.edgeTimer);
+      this.edgeTimer = null;
+      return;
+    }
+    if (this.edgeTimer) return;
+    this.edgeTimer = setInterval(() => {
+      const o = over();
+      if (!o) {
+        clearInterval(this.edgeTimer);
+        this.edgeTimer = null;
+        return;
+      }
+      const before = this.scroller.scrollLeft;
+      this.scroller.scrollLeft = before + clamp(o, -EDGE, EDGE) * 0.6;
+      if (this.scroller.scrollLeft === before) return;
+      this.onScroll();
+      this.dragTo(this.dragPoint.x, this.dragPoint.alt);
+    }, 30);
+  }
+
   up(e) {
     const d = this.drag;
     if (!d) return;
     this.drag = null;
+    this.dragPoint = null;
+    clearInterval(this.edgeTimer);
+    this.edgeTimer = null;
     try { this.scroller.releasePointerCapture(e.pointerId); } catch { /* released */ }
-    if (d.mode === 'fxEdge' || d.mode === 'fxPick') {
+    if (d.mode === 'fxEdge' || d.mode === 'fxPick' || d.mode === 'fxMove') {
       if (d.moved) {
+        if (d.kind === 'zoom') this.zooms.sort((p, q) => p.a - q.a);
         this.pushHistory(d.before);
         this.saveSoon();
       }
@@ -1607,7 +1780,7 @@ export class Cutter {
   key(e) {
     if (!this.isOpen) return;
     if (document.querySelector('.backdrop:not([hidden]), .busy:not([hidden])')) return;
-    if (e.target.matches('input[type=text], textarea, select')) return;
+    if (e.target.matches && e.target.matches('input[type=text], textarea, select')) return;
     const k = e.key;
     const lower = k.toLowerCase();
     const frame = 1 / this.fps;
@@ -1622,6 +1795,10 @@ export class Cutter {
     else if (k === 'ArrowRight') this.seek(this.t + (e.shiftKey ? 5 : 1));
     else if (k === ',') this.seek(this.t - frame);
     else if (k === '.') this.seek(this.t + frame);
+    else if (k === 'ArrowUp') this.gotoSeam(-1);
+    else if (k === 'ArrowDown') this.gotoSeam(1);
+    else if (!e.ctrlKey && lower === 'p') this.previewCut();
+    else if (k === '?' || k === 'F1') this.toggleKeys();
     else if (k === 'Home') this.seek(0);
     else if (k === 'End') this.seek(this.outDur);
     else if (k === 'Delete' || k === 'Backspace') {
@@ -1653,7 +1830,7 @@ export class Cutter {
       if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); }
       else if (this.zoomDrawing) { this.endZoomDraw(); this.renderZoomBox(); }
       else if (this.blurSel || this.zoomSel) { this.setFxSel(null, null); this.renderAll(); }
-      else if (!this.pop.hidden || !this.syncPop.hidden || !this.fillerPop.hidden) this.closePops();
+      else if (!this.pop.hidden || !this.syncPop.hidden || !this.fillerPop.hidden || !this.keysPop.hidden) this.closePops();
       else { this.sel = null; this.focus = -1; this.renderAll(); }
     } else handled = false;
     if (handled) {
@@ -2647,6 +2824,7 @@ export class Cutter {
     if (this.sel && !(this.drag && this.drag.mode === 'scrub')) {
       b.innerHTML = `
         <span class="bub-len">${fmtLen(this.sel.b - this.sel.a)}</span>
+        <button class="bub" data-act="preview" title="Toca um pouco antes, pula o trecho e segue: como vai ficar sem ele">${icon('play', 13)} Ouvir sem o trecho <kbd>P</kbd></button>
         <button class="bub danger" data-act="remove">${icon('scissors', 14)} Remover trecho <kbd>Del</kbd></button>
         <button class="bub-x" data-act="clear" title="Cancelar seleção (Esc)">${icon('x', 14)}</button>`;
       this.placeBubble((this.xOf(this.sel.a) + this.xOf(this.sel.b)) / 2);

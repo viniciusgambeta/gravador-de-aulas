@@ -82,6 +82,8 @@ contextBridge.exposeInMainWorld('api', {
     finish: (opts) => ipcRenderer.invoke('rec:finish', opts),
     discard: () => ipcRenderer.invoke('rec:discard'),
     status: (s) => ipcRenderer.send('rec:status', s),
+    note: (n) => ipcRenderer.send('rec:note', n),
+    onRecovered: on('rec:recovered'),
     onGo: on('rec:go'),
     onCancel: on('rec:cancel'),
     onError: on('rec:error'),
@@ -94,6 +96,7 @@ contextBridge.exposeInMainWorld('api', {
     finalized: () => ipcRenderer.invoke('ui:finalized'),
     onHotkey: on('hotkey'),
     focus: () => ipcRenderer.invoke('ui:focus'),
+    onAway: on('ui:away'),
     onBarAction: on('bar:action'),
   },
 

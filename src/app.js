@@ -18,11 +18,13 @@ hydrateIcons();
 // ================================================================== state
 
 const info = await api.info();
-if (info.channel === 'beta') $('.brand-name').insertAdjacentHTML('beforeend', ' <span class="beta-pill">Beta</span>');
+if (info.channel === 'beta' || /beta/i.test(info.version || '')) {
+  $('.brand-name').insertAdjacentHTML('beforeend', ` <span class="beta-pill" title="Versão ${esc(info.version || '')}">Beta</span>`);
+}
 if (info.channel === 'stable') {
   setTimeout(async () => {
     const u = await api.checkUpdate().catch(() => null);
-    if (u && u.newer) toast(`Saiu a versão ${u.version} do Gravador de Aulas.`, 'info', 20000, { label: 'Baixar', onClick: () => api.openRelease(u.url) });
+    if (u && u.newer) toast(`Saiu a versão ${u.version} do Honk!.`, 'info', 20000, { label: 'Baixar', onClick: () => api.openRelease(u.url) });
   }, 10000);
 }
 const saved = await api.getSettings();
@@ -49,6 +51,7 @@ const prefs = {
   noise: true,
   systemAudio: false,
   openEditor: true,
+  exportFast: false, // quicker export, a little less sharp on fine text
   levelAudio: true,
   keepOriginal: false,
   recordMode: 'final', // 'final' | 'all' (final + camera + screen)
@@ -622,6 +625,20 @@ function setView(next) {
     if (!cutter.isOpen) resumeCapture();
   }
 }
+
+// Left minimized with nothing being recorded, the studio lets go of the
+// camera, the microphone and the screen: the camera's light goes off and the
+// processor rests. They come back with the window, or when a recording starts
+// (the record shortcut works as before).
+let awaySince = 0;
+function setAway(away) {
+  awaySince = away ? performance.now() : 0;
+  if (!away && view === 'studio' && !cutter.isOpen && R.state === 'idle') resumeCapture();
+}
+api.ui.onAway(setAway);
+setInterval(() => {
+  if (awaySince && performance.now() - awaySince > 15000 && R.state === 'idle' && !R.askingName && !captureSuspended) suspendCapture();
+}, 5000);
 
 // ================================================================== history (undo / redo)
 
@@ -1776,6 +1793,7 @@ function renderSettings() {
   $('#set-zoomscale').value = String(prefs.zoomScale || 1.5);
   applySync();
   $('#set-editor').checked = prefs.openEditor;
+  $('#set-fast').checked = !!prefs.exportFast;
   $('#set-level').checked = prefs.levelAudio;
   $('#set-keep').checked = prefs.keepOriginal;
   $('#intro-enabled').checked = prefs.introEnabled;
@@ -1891,6 +1909,7 @@ function bindSettings() {
   $('#set-zoomscale').addEventListener('change', (e) => { prefs.zoomScale = Number(e.target.value) || 1.5; persist(); });
   $('#sync-start').addEventListener('click', runCalibration);
   $('#set-editor').addEventListener('change', (e) => { prefs.openEditor = e.target.checked; persist(); });
+  $('#set-fast').addEventListener('change', (e) => { prefs.exportFast = e.target.checked; persist(); });
   $('#set-level').addEventListener('change', (e) => { prefs.levelAudio = e.target.checked; persist(); });
   $('#set-keep').addEventListener('change', (e) => { prefs.keepOriginal = e.target.checked; persist(); });
   $('#intro-enabled').addEventListener('change', (e) => { prefs.introEnabled = e.target.checked; persist(); });
@@ -2113,6 +2132,7 @@ compositor.onScene = (sc) => {
   if (last && same(last) === same(st)) return;
   if (last && st.t - last.t < 0.05) R.scenes.pop(); // dragged: keep the last one
   R.scenes.push(st);
+  noteRecording();
 };
 
 // The screen layer's rectangle inside the picture.
@@ -2174,6 +2194,7 @@ async function toggleZoom() {
     api.zoom.frame(null);
     if (t - z.a >= 0.6) R.zooms.push({ a: z.a, b: t, cx: z.cx, cy: z.cy, z: z.z });
     sendBarStatus();
+    noteRecording();
     return;
   }
   const { w: W, h: H } = dims();
@@ -2393,6 +2414,22 @@ function beginRecording() {
   setRecUI();
   api.ui.recordingStarted({ layouts: barLayouts(), active: activeIndex(), orientation: S.orientation });
   sendBarStatus();
+  noteRecording();
+}
+
+// What is known about the recording so far goes to the main process, which
+// keeps it beside the takes: if the app or the computer goes down, the lesson
+// is put back together on the next start with its marks, zooms and layouts.
+function noteRecording() {
+  if (R.state !== 'recording' && R.state !== 'paused') return;
+  const d = DIMS[R.orientation];
+  api.rec.note({
+    mime: R.mime,
+    meta: {
+      orientation: R.orientation, width: d.w, height: d.h, fps: prefs.fps, stereo: R.stereo, screenCrop: activeCrop(), syncMs: R.syncMs,
+      markers: R.markers, transMarks: R.transMarks, zooms: R.zooms, scenes: R.scenes,
+    },
+  });
 }
 
 // "Errei": marks the moment in the recording. The editor lists the marks and
@@ -2401,6 +2438,7 @@ function markMistake() {
   if (R.state !== 'recording' || !R.startedAt) return;
   R.markers.push(Math.round(elapsed() / 10) / 100);
   sendBarStatus();
+  noteRecording();
 }
 
 // "Transição": a transition goes here; the editor puts it in (at the pause nearest the mark).
@@ -2410,6 +2448,7 @@ function markTransition() {
   if (R.transMarks.some((x) => Math.abs(x - t) < 1)) return; // a double press
   R.transMarks.push(t);
   sendBarStatus();
+  noteRecording();
 }
 
 function releaseRecorders() {
@@ -2617,6 +2656,7 @@ async function exportProject(project, { seq, removed, inserts, audioDelay, intro
       introApplied: !!project.introApplied,
       fps: prefs.fps,
       crf: QUALITY[prefs.quality].crf,
+      speed: prefs.exportFast ? 'fast' : 'small',
       stereo: project.stereo,
       level: prefs.levelAudio,
       hasAudio: project.hasAudio !== false,
@@ -2824,7 +2864,7 @@ const modalMeter = $('#mic-meter .fill');
 const ticker = createTicker((now) => {
   const recordingNow = R.state === 'recording' || R.state === 'paused';
   // While editing, exporting or browsing nothing is being recorded: leave the CPU to them.
-  if ((busyElsewhere() || gallery.isOpen) && !recordingNow) return;
+  if ((busyElsewhere() || gallery.isOpen || (awaySince && captureSuspended)) && !recordingNow) return;
   compositor.draw(now);
   if (R.state === 'recording') compositor.pushFrame();
 
@@ -3056,6 +3096,16 @@ function bindRecordingEvents() {
   api.rec.onGo(beginRecording);
   api.rec.onCancel(cancelCountdown);
   api.rec.onError((msg) => toast(`Erro ao gravar no disco: ${msg}`, 'error', 8000));
+  // A recording cut short (the app closed by force, the computer went down) was put back together.
+  api.rec.onRecovered((list) => {
+    if (!list || !list.length) return;
+    gallery.markStale();
+    const names = list.map((l) => `“${l.title}”`).join(', ');
+    toast(list.length === 1
+      ? `Recuperei uma gravação que tinha sido interrompida: ${names}. Ela está na Galeria, como rascunho.`
+      : `Recuperei ${list.length} gravações que tinham sido interrompidas: ${names}. Estão na Galeria, como rascunhos.`,
+    'ok', 20000, { label: 'Abrir galeria', onClick: () => setView('gallery') });
+  });
   api.exporter.onProgress(setExportProgress);
 
   api.ui.onHotkey((name) => {
@@ -3139,5 +3189,6 @@ applyLogo();
 renderAreaRow();
 
 window.__app = {
+  setAway, isSuspended: () => captureSuspended,
   S, R, prefs, compositor, screenMapping, stageOf, zoomView, mixer, feeds, cutter, gallery, startRecording, stopRecording, togglePause, setActiveLayout, setOrientation, setView, exportProject,
 };
