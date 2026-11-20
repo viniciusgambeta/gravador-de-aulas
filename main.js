@@ -338,7 +338,19 @@ function hideBar() {
 
 // ---------------------------------------------------------------- shortcuts
 
+// A controller (an Ulanzi Dial, a macro pad) sends keys that no keyboard has,
+// F13 to F23, so they never clash with another program. What each one does
+// depends on what the studio is doing, recording or editing (see app.js).
+const CONTROLLER = [
+  ['F13', 'dial:left'], ['F14', 'dial:right'], ['F15', 'dial:press'],
+  ['F16', 'dial:hold-left'], ['F17', 'dial:hold-right'], // pressed and turned
+  ['F18', 'ctl:a-left'], ['F19', 'ctl:a-right'], // a button held, the dial turned
+  ['F20', 'ctl:b-left'], ['F21', 'ctl:b-right'],
+  ['F22', 'ctl:c'], ['F23', 'ctl:d'],
+];
+
 const SHORTCUTS = [
+  ...CONTROLLER,
   ['Alt+Shift+R', 'record'],
   ['Alt+Shift+P', 'pause'],
   ['Alt+Shift+M', 'mark'],
@@ -1865,6 +1877,16 @@ function showZoomFrame(rect) {
       .t{position:absolute;left:10px;top:10px;padding:5px 10px;border-radius:7px;background:#3ee08f;color:#06240f}
       </style><div class="f"></div><div class="t">Zoom · Alt+Shift+Z para sair</div>`;
     zoomWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  }
+  // how much it zooms, kept up to date while the size is changed (a controller's dial)
+  if (rect.label) {
+    const win = zoomWin;
+    const set = () => {
+      if (win.isDestroyed()) return;
+      win.webContents.executeJavaScript(`document.querySelector('.t').textContent = ${JSON.stringify(String(rect.label))}`).catch(() => {});
+    };
+    if (win.webContents.isLoading()) win.webContents.once('did-finish-load', set);
+    else set();
   }
   zoomWin.setBounds(b);
   zoomWin.showInactive();

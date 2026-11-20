@@ -135,6 +135,12 @@ api.bar.onStatus((s) => {
     $('#b-zoom').hidden = !s.zoom;
     fitWindow();
   }
+  // how much it is zooming (changed with a controller's dial)
+  const zl = s.zoom && s.zoomPct ? `Zoom ${s.zoomPct}%` : 'Zoom';
+  if ($('#b-zoom span').textContent !== zl) {
+    $('#b-zoom span').textContent = zl;
+    fitWindow();
+  }
   const nt = s.trans || 0;
   if (String(nt || '') !== $('#trans-n').textContent) {
     $('#trans-n').textContent = nt || '';

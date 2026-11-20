@@ -37,6 +37,7 @@ Se a câmera ou o microfone não aparecerem: Configurações do Windows → Priv
 | `Alt+Shift+P` | Pausar / continuar |
 | `Alt+Shift+1…9` | Trocar de layout |
 | `Alt+Shift+Z` | Zoom onde está o mouse (de novo para sair) |
+| `F14` / `F13` (dial de um controle) | Com o zoom ligado: mais / menos zoom |
 | `Alt+Shift+M` | Marcar um erro |
 | `Alt+Shift+T` | Marcar uma transição (o editor já a coloca na pausa mais próxima) |
 | `Espaço`, `J`/`K`/`L` | Editor: tocar, voltar, pausar, acelerar |
@@ -46,6 +47,27 @@ Se a câmera ou o microfone não aparecerem: Configurações do Windows → Priv
 | `N`, `M`, `X` | Editor: próximo erro/vício, pôr ou tirar uma marca, "não é vício" |
 | `Shift+Z`, `B` | Editor: zoom na tela, desfocar uma área |
 | `?` | Editor: todos os atalhos |
+
+## Controle (Ulanzi Dial)
+
+O Honk! pode ser controlado por um **Ulanzi Dial (D100H)**. Em `extras/ulanzi/Honk - Ulanzi Dial.ulanziDeckProfile` há uma pré-definição pronta: no Ulanzi Studio, com o Dial selecionado, importe esse arquivo como perfil. O Ulanzi Studio precisa estar aberto para os botões funcionarem.
+
+| Controle | Gravando | No editor (janela do Honk! na frente) |
+| --- | --- | --- |
+| Botão de cima, esquerda | Liga/desliga o zoom onde está o mouse | Marcar um zoom |
+| Botão de cima, meio | Marca um erro | Põe ou tira uma marca |
+| Botão de cima, direita | Marca uma transição | Transição na agulha |
+| Girar o dial | Com o zoom ligado: mais ou menos zoom | Anda no vídeo (devagar: quadro a quadro; rápido: mais longe). Com um zoom selecionado: o tamanho dele |
+| Apertar o dial | Liga/desliga o zoom | Toca e pausa; com um trecho selecionado, ouve como fica sem ele |
+| Apertar e girar o dial | | Zoom da linha do tempo |
+| Lateral "Segurar + girar: layout" | Troca de layout | Seleciona um trecho a partir da agulha |
+| Lateral "Segurar + girar: erros e cortes" | | Passa pelos erros e vícios (ou pelos cortes) |
+| Lateral "Remover" | | Remove a seleção |
+| Lateral "Desfazer" | | Desfaz |
+
+O tamanho de cada clique do dial no zoom fica em Configurações → Gravação → "Passo do dial no zoom" (5%, 10% ou 25%). O zoom fica com o tamanho em que terminou, e ainda pode ser ajustado no editor.
+
+Os três botões de cima enviam os atalhos de sempre (`Alt+Shift+Z`, `Alt+Shift+M`, `Alt+Shift+T`). O dial e os botões laterais enviam `F13` a `F23`, teclas que nenhum teclado tem e por isso não atrapalham outros programas; qualquer outro controle que envie essas teclas funciona igual. Para refazer o arquivo: `python scripts/make-ulanzi-profile.py`.
 
 ## Desenvolvimento
 

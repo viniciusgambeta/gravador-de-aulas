@@ -881,10 +881,23 @@ export class Cutter {
       this.toast('Nada para revisar. Marque erros ao gravar (Alt+Shift+M) ou aqui com M; ou procure vícios.', 'info', 5000);
       return;
     }
-    const here = this.sel ? (this.sel.a + this.sel.b) / 2 : this.t;
-    const next = dir > 0
-      ? list.find((x) => x.o > here + 0.05) || list[0]
-      : [...list].reverse().find((x) => x.o < here - 0.05) || list[list.length - 1];
+    // the one selected now, if the selection is exactly an item's
+    const spanOf = (x) => {
+      const oa = this.outNear(x.src[0]);
+      return [this.snapOut(oa), this.snapOut(Math.max(oa + 1 / this.fps, this.outNear(x.src[1])))];
+    };
+    const cur = this.sel ? list.findIndex((x) => {
+      const [a, b] = spanOf(x);
+      return Math.abs(a - this.sel.a) < 0.05 && Math.abs(b - this.sel.b) < 0.05;
+    }) : -1;
+    let next;
+    if (cur >= 0) next = list[(cur + dir + list.length) % list.length];
+    else {
+      const here = this.sel ? (this.sel.a + this.sel.b) / 2 : this.t;
+      next = dir > 0
+        ? list.find((x) => x.o > here + 0.05) || list[0]
+        : [...list].reverse().find((x) => x.o < here - 0.05) || list[list.length - 1];
+    }
     this.selectSrc(next.src);
   }
 
@@ -1801,12 +1814,8 @@ export class Cutter {
     else if (k === '?' || k === 'F1') this.toggleKeys();
     else if (k === 'Home') this.seek(0);
     else if (k === 'End') this.seek(this.outDur);
-    else if (k === 'Delete' || k === 'Backspace') {
-      if (this.sel) this.removeSelection();
-      else if (this.blurSel) this.deleteBlur(this.blurSel);
-      else if (this.zoomSel) this.deleteZoom(this.zoomSel);
-      else if (this.focus >= 0) this.restoreSeam(this.seams[this.focus]);
-    } else if (e.ctrlKey && lower === 'z' && !e.shiftKey) this.undo();
+    else if (k === 'Delete' || k === 'Backspace') this.removeKey();
+    else if (e.ctrlKey && lower === 'z' && !e.shiftKey) this.undo();
     else if (e.ctrlKey && (lower === 'y' || (lower === 'z' && e.shiftKey))) this.redo();
     else if (!e.ctrlKey && lower === 'q') this.removeBefore();
     else if (!e.ctrlKey && lower === 'w') this.removeAfter();
@@ -1837,6 +1846,123 @@ export class Cutter {
       e.preventDefault();
       e.stopImmediatePropagation();
     }
+  }
+
+  // Del: what is selected goes (a stretch, a blur, a zoom); on a cut, it comes back.
+  removeKey() {
+    if (this.sel) this.removeSelection();
+    else if (this.blurSel) this.deleteBlur(this.blurSel);
+    else if (this.zoomSel) this.deleteZoom(this.zoomSel);
+    else if (this.focus >= 0) this.restoreSeam(this.seams[this.focus]);
+  }
+
+  toggleZoomDraw() {
+    if (this.zoomDrawing) {
+      this.endZoomDraw();
+      this.renderZoomBox();
+    } else this.startZoomDraw();
+  }
+
+  // ---------------------------------------------------------------- controller (a dial and a few buttons)
+  // An Ulanzi Dial or the like: the dial moves the playhead like a jog wheel,
+  // pressed it plays, pressed and turned it zooms the timeline; a button held
+  // while turning selects, another goes over marks and cuts.
+
+  // How far one click of the dial goes: turned slowly, a frame; faster, more.
+  // Judged by how many clicks came in the last moments, not by the gap since
+  // the last one (two clicks now and then arrive together).
+  dialStep() {
+    const now = performance.now();
+    this.dialTicks = (this.dialTicks || []).filter((t) => now - t < 400);
+    this.dialTicks.push(now);
+    const n = this.dialTicks.length;
+    return n >= 8 ? 0.5 : n >= 5 ? 0.2 : n >= 3 ? 3 / this.fps : 1 / this.fps;
+  }
+
+  // Keeps a moment in view when the timeline is zoomed in.
+  reveal(o) {
+    if (this.fitMode || (this.xOf(o) >= 30 && this.xOf(o) <= this.viewW - 30)) return;
+    this.scroller.scrollLeft = Math.max(0, o * this.pps - this.viewW / 2);
+    this.onScroll();
+  }
+
+  control(name, dir) {
+    if (!this.p || !this.outDur) return;
+    if (name === 'dial:right' || name === 'dial:left') {
+      // with a zoom selected the dial sets its size, as it does while recording
+      if (this.zoomSel && !this.playing && this.zooms.some((z) => z.id === this.zoomSel)) {
+        this.dialScale(dir);
+        return;
+      }
+      const step = this.dialStep();
+      if (this.playing) this.pause();
+      this.seek(this.snapOut(this.t + dir * step));
+      this.reveal(this.t);
+    } else if (name === 'dial:press') {
+      if (this.playing || this.reverseTimer) this.pause();
+      else if (this.blurDrawing || this.zoomDrawing) {
+        this.endBlurDraw();
+        this.endZoomDraw();
+        this.renderAll();
+      } else if (this.zoomSel || this.blurSel) {
+        this.setFxSel(null, null); // done with it: the dial moves the playhead again
+        this.renderAll();
+      } else if (this.sel) this.previewCut();
+      else this.play();
+    } else if (name === 'dial:hold-right' || name === 'dial:hold-left') {
+      const x = this.xOf(this.t);
+      this.zoomAt(dir > 0 ? 1.3 : 1 / 1.3, x >= 0 && x <= this.viewW ? x : this.viewW / 2);
+    } else if (name.startsWith('ctl:a-')) {
+      this.dialSelect(dir);
+    } else if (name.startsWith('ctl:b-')) {
+      const now = performance.now();
+      if (now - (this.reviewAt || 0) < 160) return; // one step per click, however fast it turns
+      this.reviewAt = now;
+      if (this.reviewItems().length) this.gotoNext(dir);
+      else this.gotoSeam(dir);
+    } else if (name === 'ctl:c') {
+      this.removeKey();
+    } else if (name === 'ctl:d') {
+      this.undo();
+    }
+  }
+
+  // A button held and the dial turned: a selection grows from where the
+  // playhead is, one end staying put (or the end of one made with the mouse moves).
+  dialSelect(dir) {
+    const step = this.dialStep();
+    if (this.playing) this.pause();
+    const s = this.sel;
+    let k = this.dialSel;
+    if (!k || (s ? k.a !== s.a || k.b !== s.b : Math.abs(k.at - this.t) > 1e-3)) {
+      const t = this.snapOut(this.t);
+      k = s ? { anchor: s.a, at: s.b } : { anchor: t, at: t };
+    }
+    k.at = clamp(this.snapOut(k.at + dir * step), 0, this.outDur);
+    const a = Math.min(k.anchor, k.at);
+    const b = Math.max(k.anchor, k.at);
+    this.sel = b - a >= 1 / this.fps ? { a, b } : null;
+    k.a = a;
+    k.b = b;
+    this.dialSel = k;
+    this.focus = -1;
+    this.setFxSel(null, null);
+    this.seek(k.at);
+    this.reveal(k.at);
+    this.renderAll();
+  }
+
+  // The dial on a selected zoom: its size, one undo step for each turn.
+  dialScale(dir) {
+    const z = this.zooms.find((x) => x.id === this.zoomSel);
+    if (!z) return;
+    const now = performance.now();
+    if (now - (this.dialScaleAt || 0) > 1200) this.pushHistory(this.snapshot());
+    this.dialScaleAt = now;
+    z.z = Math.round(clamp(z.z + dir * 0.05, ZOOM_MIN, ZOOM_MAX) * 100) / 100;
+    try { localStorage.setItem('zoom-scale', String(z.z)); } catch { /* private */ }
+    this.saveSoon();
+    this.renderAll();
   }
 
   zoomToSel() {

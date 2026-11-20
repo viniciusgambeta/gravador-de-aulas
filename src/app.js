@@ -47,6 +47,7 @@ const prefs = {
   screenFlip: false,
   turn: { camera: 0, screen: 0 }, // clockwise degrees: 0, 90, 180, 270
   zoomScale: 1.5, // zoom marked while recording (Alt+Shift+Z): 150%
+  zoomStep: 0.05, // how much one click of a controller's dial changes a zoom that is on
   micGain: 1,
   noise: true,
   systemAudio: false,
@@ -1791,6 +1792,7 @@ function renderSettings() {
   $('#set-minimize').checked = prefs.minimizeOnRecord;
   $('#set-zoomsrc').checked = prefs.zoomSource !== false;
   $('#set-zoomscale').value = String(prefs.zoomScale || 1.5);
+  $('#set-zoomstep').value = String(prefs.zoomStep || 0.05);
   applySync();
   $('#set-editor').checked = prefs.openEditor;
   $('#set-fast').checked = !!prefs.exportFast;
@@ -1907,6 +1909,7 @@ function bindSettings() {
   $('#set-minimize').addEventListener('change', (e) => { prefs.minimizeOnRecord = e.target.checked; persist(); });
   $('#set-zoomsrc').addEventListener('change', (e) => { prefs.zoomSource = e.target.checked; persist(); });
   $('#set-zoomscale').addEventListener('change', (e) => { prefs.zoomScale = Number(e.target.value) || 1.5; persist(); });
+  $('#set-zoomstep').addEventListener('change', (e) => { prefs.zoomStep = Number(e.target.value) || 0.05; persist(); });
   $('#sync-start').addEventListener('click', runCalibration);
   $('#set-editor').addEventListener('change', (e) => { prefs.openEditor = e.target.checked; persist(); });
   $('#set-fast').addEventListener('change', (e) => { prefs.exportFast = e.target.checked; persist(); });
@@ -2183,6 +2186,64 @@ function zoomView(r, cx, cy, z) {
   };
 }
 
+// The zoomed area on the real screen, for the frame drawn around it.
+function zoomFrame(bounds, cx, cy, z) {
+  const map = screenMapping();
+  if (!map || !bounds) return null;
+  const v = zoomView(screenRect(), cx, cy, z);
+  const p0 = map.toRaw(v.x, v.y);
+  const p1 = map.toRaw(v.x + v.w, v.y + v.h);
+  return {
+    x: bounds.x + Math.min(p0.x, p1.x) * bounds.width,
+    y: bounds.y + Math.min(p0.y, p1.y) * bounds.height,
+    width: Math.abs(p1.x - p0.x) * bounds.width,
+    height: Math.abs(p1.y - p0.y) * bounds.height,
+    label: `Zoom ${Math.round(z * 100)}% · Alt+Shift+Z para sair`,
+  };
+}
+
+// A controller's dial while a zoom is on: more or less zoom than the default,
+// the frame on the screen following along. The whole zoom takes the size it
+// ends with (the editor can still change it). One click of the dial is one
+// step (Configurações → Gravação says how big).
+function nudgeZoom(dir) {
+  if ((R.state !== 'recording' && R.state !== 'paused') || !R.zoomOn) return;
+  const step = Number(prefs.zoomStep) || 0.05;
+  const z = Math.round(Math.min(4, Math.max(1.1, R.zoomOn.z + dir * step)) * 100) / 100;
+  if (z === R.zoomOn.z) return;
+  R.zoomOn.z = z;
+  const s = R.zoomSpot;
+  if (s) api.zoom.frame(zoomFrame(s.bounds, s.cx, s.cy, z));
+  sendBarStatus();
+}
+
+// The same buttons serve both moments. While recording they mark and zoom;
+// with the editor open and the window in front, they edit.
+function editingNow() {
+  return cutter.isOpen && R.state === 'idle' && document.hasFocus()
+    && !document.querySelector('.backdrop:not([hidden]), .busy:not([hidden])');
+}
+
+let layoutTurnedAt = 0;
+function controller(name) {
+  const dir = name.endsWith('right') ? 1 : name.endsWith('left') ? -1 : 0;
+  if (R.state === 'recording' || R.state === 'paused') {
+    if (name === 'dial:right' || name === 'dial:left') nudgeZoom(dir);
+    else if (name === 'dial:press') toggleZoom();
+    else if (name.startsWith('ctl:a-')) {
+      // a button held and the dial turned: the next or the previous layout
+      const now = performance.now();
+      if (now - layoutTurnedAt < 350) return;
+      layoutTurnedAt = now;
+      const list = layouts();
+      const l = list[(activeIndex() + dir + list.length) % list.length];
+      if (l) setActiveLayout(l.id);
+    }
+    return;
+  }
+  if (editingNow()) cutter.control(name, dir);
+}
+
 // Alt+Shift+Z: zoom in where the mouse is (that spot stays the center, the
 // mouse is not followed); again to come back. The editor applies it.
 async function toggleZoom() {
@@ -2191,6 +2252,7 @@ async function toggleZoom() {
   if (R.zoomOn) {
     const z = R.zoomOn;
     R.zoomOn = null;
+    R.zoomSpot = null;
     api.zoom.frame(null);
     if (t - z.a >= 0.6) R.zooms.push({ a: z.a, b: t, cx: z.cx, cy: z.cy, z: z.z });
     sendBarStatus();
@@ -2202,28 +2264,21 @@ async function toggleZoom() {
   const zs = prefs.zoomScale || 1.5;
   let cx = rect.x + rect.w / 2;
   let cy = rect.y + rect.h / 2;
-  let frame = null;
+  let bounds = null;
   const map = screenMapping();
   if (map) {
     try {
-      const { cursor, bounds } = await api.zoom.cursor(S.screen.displayId);
-      const pt = map.toPic((cursor.x - bounds.x) / bounds.width, (cursor.y - bounds.y) / bounds.height);
+      const at = await api.zoom.cursor(S.screen.displayId);
+      bounds = at.bounds;
+      const pt = map.toPic((at.cursor.x - bounds.x) / bounds.width, (at.cursor.y - bounds.y) / bounds.height);
       cx = Math.min(Math.max(pt.x, rect.x), rect.x + rect.w);
       cy = Math.min(Math.max(pt.y, rect.y), rect.y + rect.h);
-      const v = zoomView(rect, cx, cy, zs);
-      const p0 = map.toRaw(v.x, v.y);
-      const p1 = map.toRaw(v.x + v.w, v.y + v.h);
-      frame = {
-        x: bounds.x + Math.min(p0.x, p1.x) * bounds.width,
-        y: bounds.y + Math.min(p0.y, p1.y) * bounds.height,
-        width: Math.abs(p1.x - p0.x) * bounds.width,
-        height: Math.abs(p1.y - p0.y) * bounds.height,
-      };
     } catch { /* the center of the screen, then */ }
   }
   if (R.state !== 'recording' && R.state !== 'paused') return; // stopped meanwhile
   R.zoomOn = { a: t, cx: Math.round((cx / W) * 10000) / 10000, cy: Math.round((cy / H) * 10000) / 10000, z: zs };
-  api.zoom.frame(frame);
+  R.zoomSpot = { bounds, cx, cy }; // to move the frame when the size is changed
+  api.zoom.frame(zoomFrame(bounds, cx, cy, zs));
   sendBarStatus();
 }
 
@@ -2590,6 +2645,7 @@ function sendBarStatus() {
     marks: (R.markers || []).length,
     trans: (R.transMarks || []).length,
     zoom: !!R.zoomOn,
+    zoomPct: R.zoomOn ? Math.round(R.zoomOn.z * 100) : 0,
   });
 }
 
@@ -3118,11 +3174,16 @@ function bindRecordingEvents() {
     } else if (name === 'pause') {
       togglePause();
     } else if (name === 'mark') {
-      markMistake();
+      if (editingNow()) cutter.addMarker();
+      else markMistake();
     } else if (name === 'zoom') {
-      toggleZoom();
+      if (editingNow()) cutter.toggleZoomDraw();
+      else toggleZoom();
     } else if (name === 'transition') {
-      markTransition();
+      if (editingNow()) cutter.transitionAtPlayhead();
+      else markTransition();
+    } else if (name.startsWith('dial:') || name.startsWith('ctl:')) {
+      controller(name);
     } else if (name.startsWith('layout:')) {
       const l = layouts()[Number(name.split(':')[1])];
       if (l) setActiveLayout(l.id);
@@ -3189,6 +3250,6 @@ applyLogo();
 renderAreaRow();
 
 window.__app = {
-  setAway, isSuspended: () => captureSuspended,
+  setAway, isSuspended: () => captureSuspended, controller, nudgeZoom, editingNow,
   S, R, prefs, compositor, screenMapping, stageOf, zoomView, mixer, feeds, cutter, gallery, startRecording, stopRecording, togglePause, setActiveLayout, setOrientation, setView, exportProject,
 };
