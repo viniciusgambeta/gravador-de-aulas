@@ -57,7 +57,7 @@ O Honk! pode ser controlado por um **Ulanzi Dial (D100H)**. Em `extras/ulanzi/Ho
 | Botão de cima, esquerda | Liga/desliga o zoom onde está o mouse | Marcar um zoom |
 | Botão de cima, meio | Marca um erro | Põe ou tira uma marca |
 | Botão de cima, direita | Marca uma transição | Transição na agulha |
-| Girar o dial | Com o zoom ligado: mais ou menos zoom | Anda no vídeo (devagar: quadro a quadro; rápido: mais longe). Com um zoom selecionado: o tamanho dele |
+| Girar o dial | Com o zoom ligado: mais ou menos zoom, centrado onde o mouse está | Anda no vídeo (devagar: quadro a quadro; rápido: mais longe). Com um zoom selecionado: o tamanho dele |
 | Apertar o dial | Liga/desliga o zoom | Toca e pausa; com um trecho selecionado, ouve como fica sem ele |
 | Apertar e girar o dial | | Zoom da linha do tempo |
 | Lateral "Segurar + girar: layout" | Troca de layout | Seleciona um trecho a partir da agulha |
@@ -65,7 +65,7 @@ O Honk! pode ser controlado por um **Ulanzi Dial (D100H)**. Em `extras/ulanzi/Ho
 | Lateral "Remover" | | Remove a seleção |
 | Lateral "Desfazer" | | Desfaz |
 
-O tamanho de cada clique do dial no zoom fica em Configurações → Gravação → "Passo do dial no zoom" (5%, 10% ou 25%). O zoom fica com o tamanho em que terminou, e ainda pode ser ajustado no editor.
+O tamanho de cada clique do dial no zoom fica em Configurações → Gravação → "Passo do dial no zoom" (5%, 10% ou 25%). Cada giro fica registrado com o momento, o tamanho e a posição do mouse: o vídeo final aproxima, afasta e muda de lugar como foi feito na gravação. No editor, o zoom pode ser movido e redimensionado por inteiro, e "Sem movimento" o deixa fixo, como terminou.
 
 Os três botões de cima enviam os atalhos de sempre (`Alt+Shift+Z`, `Alt+Shift+M`, `Alt+Shift+T`). O dial e os botões laterais enviam `F13` a `F23`, teclas que nenhum teclado tem e por isso não atrapalham outros programas; qualquer outro controle que envie essas teclas funciona igual. Para refazer o arquivo: `python scripts/make-ulanzi-profile.py`.
 

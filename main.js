@@ -1168,9 +1168,27 @@ async function runExport(job) {
           const si = z.shadow ? await loopImage('shadow', z.shadow) : -1;
           const shift = `setpts=PTS-STARTPTS+${f0}/(${fps}*TB)`;
           // the visible window eases from the whole screen to the zoomed area and back
-          const zx = Number.isFinite(z.zxf) ? `iw*${z.zxf.toFixed(6)}` : (z.zx || 0).toFixed(2);
-          const zy = Number.isFinite(z.zyf) ? `ih*${z.zyf.toFixed(6)}` : (z.zy || 0).toFixed(2);
-          vGraph.push(`${source},zoompan=z='1/(1+(${z.ratio.toFixed(5)}-1)*${E})':x='${zx}*${E}':y='${zy}*${E}':d=1:s=${z.rw}x${z.rh}:fps=${fps},format=yuva420p[zz${k}]`);
+          // The zoomed area can change along the way (a controller's dial while
+          // recording): each change eases in from its frame on, and they add up.
+          const T = Math.max(1, Math.round((z.moveT || 0.3) * fps));
+          const byFrame = new Map();
+          for (const mv of (z.moves || [])) {
+            if (!mv || ![mv.at, mv.dw, mv.dx, mv.dy].every(Number.isFinite)) continue;
+            const f = Math.max(0, Math.round(mv.at * fps));
+            const sum = byFrame.get(f) || { dw: 0, dx: 0, dy: 0 };
+            byFrame.set(f, { dw: sum.dw + mv.dw, dx: sum.dx + mv.dx, dy: sum.dy + mv.dy });
+          }
+          const moves = [...byFrame.entries()].sort((p, q) => p[0] - q[0]).slice(0, 400);
+          const along = (base, field) => `(${moves.reduce((acc, [f, mv]) => {
+            const d = mv[field];
+            if (Math.abs(d) < 1e-6) return acc;
+            const p = `clip((in-${f})/${T},0,1)`;
+            return `${acc}${d < 0 ? '-' : '+'}${Math.abs(d).toFixed(6)}*${p}*${p}*(3-2*${p})`;
+          }, base)})`;
+          const wf = along(z.ratio.toFixed(5), 'dw');
+          const zx = Number.isFinite(z.zxf) ? `iw*${along(z.zxf.toFixed(6), 'dx')}` : (z.zx || 0).toFixed(2);
+          const zy = Number.isFinite(z.zyf) ? `ih*${along(z.zyf.toFixed(6), 'dy')}` : (z.zy || 0).toFixed(2);
+          vGraph.push(`${source},zoompan=z='1/(1+(${wf}-1)*${E})':x='${zx}*${E}':y='${zy}*${E}':d=1:s=${z.rw}x${z.rh}:fps=${fps},format=yuva420p[zz${k}]`);
           if (mi >= 0) {
             vGraph.push(`[${mi}:v]format=gray,trim=end_frame=${N},setpts=PTS-STARTPTS[zk${k}]`);
             vGraph.push(`[zz${k}][zk${k}]alphamerge,${shift}[za${k}]`);
@@ -1382,7 +1400,7 @@ async function runExport(job) {
         audioDelay: delayMs,
         markers: job.markers || [],
         blurs: job.blurs || [],
-        zooms: (job.zooms || []).map(({ id, a, b, cx, cy, z }) => ({ id, a, b, cx, cy, z })),
+        zooms: (job.zooms || []).map(({ id, a, b, cx, cy, z, keys }) => ({ id, a, b, cx, cy, z, ...(keys && keys.length ? { keys } : {}) })),
         finalDuration: total,
         introApplied: !!intro || !!job.introApplied,
       };

@@ -30,6 +30,12 @@ const GREEN = '#3ee08f';
 const ZOOM_MIN = 1.1;
 const ZOOM_MAX = 4;
 const smooth = (p) => p * p * (3 - 2 * p);
+const ZOOM_KEY_T = 0.3; // each change made with the dial while recording eases in over this long (s)
+// The changes made to a zoom with the dial while recording, in order: { t, cx, cy, z }.
+const zoomKeys = (z) => (Array.isArray(z.keys) ? z.keys : [])
+  .filter((k) => k && [k.t, k.cx, k.cy, k.z].every(Number.isFinite))
+  .map((k) => ({ t: k.t, cx: k.cx, cy: k.cy, z: clamp(k.z, 1.1, 4) }))
+  .sort((p, q) => p.t - q.t);
 const MAX_PPS = 400;
 const BIN = 0.02; // waveform resolution (s)
 const SPEEDS = [1, 1.5, 2, 3, 4];
@@ -140,7 +146,7 @@ export class Cutter {
     this.H = project.height || 1080;
     this.scenes = Array.isArray(project.scenes) && project.scenes.length ? [...project.scenes].sort((x, y) => x.t - y.t) : null;
     this.zooms = (project.zooms || []).map((z, i) => ({
-      id: z.id || `z${i}${Date.now().toString(36)}`, a: z.a, b: z.b, cx: z.cx, cy: z.cy, z: z.z || 1.5,
+      id: z.id || `z${i}${Date.now().toString(36)}`, a: z.a, b: z.b, cx: z.cx, cy: z.cy, z: z.z || 1.5, keys: zoomKeys(z),
     }));
     this.zoomSel = null;
     this.zoomDrag = null;
@@ -1527,6 +1533,7 @@ export class Cutter {
       else if (act === 'blur-auto') this.autoBlurSpan(this.blurSel, this.srcOf(this.t));
       else if (act === 'blur-off' || act === 'fx-off') { this.setFxSel(null, null); this.renderAll(); }
       else if (act === 'zoom-del') this.deleteZoom(this.zoomSel);
+      else if (act === 'zoom-flat') this.flattenZoom(this.zoomSel);
       else if (act === 'zoom-in' || act === 'zoom-out') this.scaleZoom(this.zoomSel, act === 'zoom-in' ? 0.25 : -0.25);
     });
 
@@ -1959,7 +1966,7 @@ export class Cutter {
     const now = performance.now();
     if (now - (this.dialScaleAt || 0) > 1200) this.pushHistory(this.snapshot());
     this.dialScaleAt = now;
-    z.z = Math.round(clamp(z.z + dir * 0.05, ZOOM_MIN, ZOOM_MAX) * 100) / 100;
+    this.scaleZoomBy(z, { ...z }, clamp(z.z + dir * 0.05, ZOOM_MIN, ZOOM_MAX) / z.z);
     try { localStorage.setItem('zoom-scale', String(z.z)); } catch { /* private */ }
     this.saveSoon();
     this.renderAll();
@@ -2444,6 +2451,57 @@ export class Cutter {
     };
   }
 
+  // The area a zoom shows at `src`: the one it started with, then each change
+  // made with the dial while recording (more or less zoom, somewhere else),
+  // easing in from its moment on. Changes close together add up into one
+  // continuous movement.
+  zoomViewAt(z, r, src) {
+    const v = this.zoomView(z, r);
+    if (!z.keys || !z.keys.length || src == null) return v;
+    const out = { ...v };
+    let prev = v;
+    for (const k of z.keys) {
+      if (src <= k.t) break;
+      const kv = this.zoomView(k, r);
+      const e = smooth(clamp((src - k.t) / ZOOM_KEY_T, 0, 1));
+      for (const f of ['x', 'y', 'w', 'h']) out[f] += (kv[f] - prev[f]) * e;
+      prev = kv;
+    }
+    return out;
+  }
+
+  // A zoom moved as a whole: where it starts and every change after it.
+  shiftZoom(z, from, rect, dx, dy) {
+    const move = (s) => {
+      const b = this.zoomView(s, rect);
+      return {
+        cx: (clamp(b.x + dx, rect.x, rect.x + rect.w - b.w) + b.w / 2) / this.W,
+        cy: (clamp(b.y + dy, rect.y, rect.y + rect.h - b.h) + b.h / 2) / this.H,
+      };
+    };
+    Object.assign(z, move(from));
+    z.keys = (from.keys || []).map((k) => ({ ...k, ...move(k) }));
+  }
+
+  // More or less zoom for all of it, by the same proportion.
+  scaleZoomBy(z, from, factor) {
+    const fit = (v) => Math.round(clamp(v * factor, ZOOM_MIN, ZOOM_MAX) * 100) / 100;
+    z.z = fit(from.z);
+    z.keys = (from.keys || []).map((k) => ({ ...k, z: fit(k.z) }));
+  }
+
+  // The movement recorded with the dial is taken off: the zoom stays as it ended.
+  flattenZoom(id) {
+    const z = this.zooms.find((x) => x.id === id);
+    if (!z || !(z.keys || []).length) return;
+    this.pushHistory(this.snapshot());
+    const last = z.keys[z.keys.length - 1];
+    Object.assign(z, { cx: last.cx, cy: last.cy, z: last.z, keys: [] });
+    this.saveSoon();
+    this.renderAll();
+    this.toast('Zoom fixo, do tamanho e no lugar em que terminou. Ctrl+Z traz o movimento de volta.', 'ok', 4000);
+  }
+
   camAbove(st) {
     const cam = st.camera;
     if (!cam || !cam.v) return null;
@@ -2462,7 +2520,7 @@ export class Cutter {
       if (!geo) return null;
       const ramp = Math.min(0.5, (end - z.a) / 3);
       const e = smooth(clamp(Math.min((src - z.a) / ramp, (end - src) / ramp), 0, 1));
-      return { z, e, ...geo, view: this.zoomView(z, geo.rect) };
+      return { z, e, ...geo, view: this.zoomViewAt(z, geo.rect, src) };
     }
     return null;
   }
@@ -2593,10 +2651,10 @@ export class Cutter {
         const geo = this.zoomGeo(z.a);
         const rect = geo && geo.rect;
         if (rect) {
-          const v = this.zoomView(z, rect);
+          const v = this.zoomViewAt(z, rect, src); // as it is at the playhead
           html = `<div class="zoom-stage" style="${place(rect)}"></div>
             <div class="zoom-box" data-zoom="${z.id}" style="${place(v)}" title="Arraste para mover; puxe um canto para mudar o zoom">
-              <span class="zl">Zoom ${Math.round(z.z * 100)}%</span>
+              <span class="zl">Zoom ${Math.round((rect.w / v.w) * 100)}%</span>
               <i class="h nw" data-h="nw"></i><i class="h ne" data-h="ne"></i><i class="h sw" data-h="sw"></i><i class="h se" data-h="se"></i>
             </div>`;
         }
@@ -2659,7 +2717,10 @@ export class Cutter {
       const box = e.target.closest('[data-zoom]');
       const z = box && this.zooms.find((x) => x.id === box.dataset.zoom);
       if (!z) return;
-      this.zoomDrag = { mode: e.target.dataset.h ? 'resize' : 'move', id: z.id, p0: p, orig: { ...z }, before: this.snapshot(), moved: false };
+      this.zoomDrag = {
+        mode: e.target.dataset.h ? 'resize' : 'move', id: z.id, p0: p, src: this.srcOf(this.t),
+        orig: { ...z, keys: (z.keys || []).map((k) => ({ ...k })) }, before: this.snapshot(), moved: false,
+      };
     }
     this.zoomLayer.classList.add('dragging');
     try { this.zoomLayer.setPointerCapture(e.pointerId); } catch { /* not a live pointer */ }
@@ -2693,19 +2754,19 @@ export class Cutter {
     const geo = this.zoomGeo(z.a);
     const rect = geo && geo.rect;
     if (!rect) return;
+    // the box is the zoom as it shows at the playhead; one that changes along
+    // the way (the dial, while recording) is moved and sized as a whole
+    const v = this.zoomViewAt(d.orig, rect, d.src);
     if (d.mode === 'move') {
-      // the center, kept so that the box stays inside the screen
-      const v = this.zoomView(d.orig, rect);
+      // kept so that the box stays inside the screen
       const nx = clamp(v.x + dx, rect.x, rect.x + rect.w - v.w);
       const ny = clamp(v.y + dy, rect.y, rect.y + rect.h - v.h);
-      z.cx = (nx + v.w / 2) / this.W;
-      z.cy = (ny + v.h / 2) / this.H;
+      this.shiftZoom(z, d.orig, rect, nx - v.x, ny - v.y);
     } else {
       // a corner: the size around the same center
-      const v = this.zoomView(d.orig, rect);
       const cx = v.x + v.w / 2;
       const w = clamp(Math.max(Math.abs(p.x - cx), Math.abs(p.y - (v.y + v.h / 2)) * (rect.w / rect.h)) * 2, rect.w / ZOOM_MAX, rect.w / ZOOM_MIN);
-      z.z = Math.round((rect.w / w) * 100) / 100;
+      this.scaleZoomBy(z, d.orig, v.w / w);
     }
     this.renderZoomBox();
     this.renderBubble();
@@ -2735,8 +2796,10 @@ export class Cutter {
     if (d.moved) {
       const z = this.zooms.find((x) => x.id === d.id);
       if (z) {
-        z.cx = Math.round(z.cx * 10000) / 10000;
-        z.cy = Math.round(z.cy * 10000) / 10000;
+        for (const s of [z, ...(z.keys || [])]) {
+          s.cx = Math.round(s.cx * 10000) / 10000;
+          s.cy = Math.round(s.cy * 10000) / 10000;
+        }
         if (d.mode === 'resize') try { localStorage.setItem('zoom-scale', String(z.z)); } catch { /* private */ }
       }
       this.pushHistory(d.before);
@@ -2789,7 +2852,7 @@ export class Cutter {
     const z = this.zooms.find((x) => x.id === id);
     if (!z) return;
     this.pushHistory(this.snapshot());
-    z.z = Math.round(clamp(z.z + step, ZOOM_MIN, ZOOM_MAX) * 100) / 100;
+    this.scaleZoomBy(z, { ...z }, clamp(z.z + step, ZOOM_MIN, ZOOM_MAX) / z.z);
     try { localStorage.setItem('zoom-scale', String(z.z)); } catch { /* private */ }
     this.saveSoon();
     this.renderAll();
@@ -2813,7 +2876,22 @@ export class Cutter {
       const rh = Math.max(16, Math.min(this.H - ry, even(rect.h)));
       const region = { x: rx, y: ry, w: rw, h: rh };
       const v = this.zoomView(z, region);
-      const item = { id: z.id, a: z.a, b: end, cx: z.cx, cy: z.cy, z: z.z, rx, ry, rw, rh, ratio: v.w / rw, from: mode === 'screen' ? 'screen' : 'main' };
+      const item = { id: z.id, a: z.a, b: end, cx: z.cx, cy: z.cy, z: z.z, keys: z.keys || [], rx, ry, rw, rh, ratio: v.w / rw, from: mode === 'screen' ? 'screen' : 'main' };
+      // each change made with the dial, as how much the visible window grows and
+      // moves (fractions of what is zoomed), from when (seconds into the zoom)
+      const windowOf = (s) => {
+        const q = this.zoomView(s, region);
+        return { w: q.w / rw, x: (q.x - rx) / rw, y: (q.y - ry) / rh };
+      };
+      let before = windowOf(z);
+      item.moves = [];
+      item.moveT = ZOOM_KEY_T;
+      for (const k of z.keys || []) {
+        if (k.t <= z.a || k.t >= end) continue;
+        const now = windowOf(k);
+        item.moves.push({ at: k.t - z.a, dw: now.w - before.w, dx: now.x - before.x, dy: now.y - before.y });
+        before = now;
+      }
       // Crops are given as fractions of the frame they cut, and kept inside
       // it: a rounding (or a recording of another size) can never ask for
       // more pixels than there are. (Asking for 1018 rows of a 1016-row
@@ -2977,7 +3055,8 @@ export class Cutter {
       const spans = this.blurOut(this.fxSpan('zoom', z));
       if (!spans.length) { b.hidden = true; return; }
       b.innerHTML = `
-        <span class="bub-len">Zoom ${Math.round(z.z * 100)}% · ${fmtLen(this.zoomEnd(z) - z.a)}${(this.zoomGeo(z.a) || {}).mode === 'full' ? ' · vídeo todo' : ''}</span>
+        <span class="bub-len">Zoom ${Math.round(z.z * 100)}%${(z.keys || []).length ? ` → ${Math.round(z.keys[z.keys.length - 1].z * 100)}%` : ''} · ${fmtLen(this.zoomEnd(z) - z.a)}${(this.zoomGeo(z.a) || {}).mode === 'full' ? ' · vídeo todo' : ''}</span>
+        ${(z.keys || []).length ? '<button class="bub" data-act="zoom-flat" title="Tira o movimento feito com o dial na gravação: o zoom fica fixo, como terminou">Sem movimento</button>' : ''}
         <button class="bub" data-act="zoom-out" title="Menos zoom">${icon('minus', 14)}</button>
         <button class="bub" data-act="zoom-in" title="Mais zoom">${icon('plus', 14)}</button>
         <button class="bub danger" data-act="zoom-del">${icon('trash', 14)} Remover <kbd>Del</kbd></button>

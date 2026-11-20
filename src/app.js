@@ -2203,18 +2203,45 @@ function zoomFrame(bounds, cx, cy, z) {
 }
 
 // A controller's dial while a zoom is on: more or less zoom than the default,
-// the frame on the screen following along. The whole zoom takes the size it
-// ends with (the editor can still change it). One click of the dial is one
-// step (Configurações → Gravação says how big).
-function nudgeZoom(dir) {
-  if ((R.state !== 'recording' && R.state !== 'paused') || !R.zoomOn) return;
+// the frame on the screen following along, centered where the mouse is now.
+// Each change is kept with its moment, so the finished video zooms in and out
+// the way it was done here. One click of the dial is one step (Configurações
+// → Gravação says how big).
+async function nudgeZoom(dir) {
+  const on = R.zoomOn;
+  if ((R.state !== 'recording' && R.state !== 'paused') || !on) return;
   const step = Number(prefs.zoomStep) || 0.05;
-  const z = Math.round(Math.min(4, Math.max(1.1, R.zoomOn.z + dir * step)) * 100) / 100;
-  if (z === R.zoomOn.z) return;
-  R.zoomOn.z = z;
-  const s = R.zoomSpot;
-  if (s) api.zoom.frame(zoomFrame(s.bounds, s.cx, s.cy, z));
+  const t = Math.round(elapsed() / 10) / 100;
+  // at once, so the next click counts from here
+  on.now.z = Math.round(Math.min(4, Math.max(1.1, on.now.z + dir * step)) * 100) / 100;
+  const z = on.now.z;
   sendBarStatus();
+  const { w: W, h: H } = dims();
+  const rect = screenRect();
+  let { cx, cy, bounds } = on.now;
+  const map = screenMapping();
+  if (map) {
+    try {
+      const at = await api.zoom.cursor(S.screen.displayId);
+      bounds = at.bounds;
+      const pt = map.toPic((at.cursor.x - bounds.x) / bounds.width, (at.cursor.y - bounds.y) / bounds.height);
+      cx = Math.min(Math.max(pt.x, rect.x), rect.x + rect.w);
+      cy = Math.min(Math.max(pt.y, rect.y), rect.y + rect.h);
+    } catch { /* it stays where it was */ }
+  }
+  if (R.zoomOn !== on) return; // turned off meanwhile
+  Object.assign(on.now, { cx, cy, bounds });
+  const key = { t, cx: Math.round((cx / W) * 10000) / 10000, cy: Math.round((cy / H) * 10000) / 10000, z };
+  const last = on.keys[on.keys.length - 1];
+  if (last && key.t - last.t < 0.02) on.keys[on.keys.length - 1] = key;
+  else on.keys.push(key);
+  api.zoom.frame(zoomFrame(bounds, cx, cy, on.now.z));
+}
+
+// A zoom as the lesson keeps it: where and how much it started, until when,
+// and the changes made along the way.
+function closedZoom(on, b) {
+  return { a: on.a, b, cx: on.cx, cy: on.cy, z: on.z, ...(on.keys.length ? { keys: on.keys } : {}) };
 }
 
 // The same buttons serve both moments. While recording they mark and zoom;
@@ -2252,9 +2279,8 @@ async function toggleZoom() {
   if (R.zoomOn) {
     const z = R.zoomOn;
     R.zoomOn = null;
-    R.zoomSpot = null;
     api.zoom.frame(null);
-    if (t - z.a >= 0.6) R.zooms.push({ a: z.a, b: t, cx: z.cx, cy: z.cy, z: z.z });
+    if (t - z.a >= 0.6) R.zooms.push(closedZoom(z, t));
     sendBarStatus();
     noteRecording();
     return;
@@ -2276,8 +2302,11 @@ async function toggleZoom() {
     } catch { /* the center of the screen, then */ }
   }
   if (R.state !== 'recording' && R.state !== 'paused') return; // stopped meanwhile
-  R.zoomOn = { a: t, cx: Math.round((cx / W) * 10000) / 10000, cy: Math.round((cy / H) * 10000) / 10000, z: zs };
-  R.zoomSpot = { bounds, cx, cy }; // to move the frame when the size is changed
+  R.zoomOn = {
+    a: t, cx: Math.round((cx / W) * 10000) / 10000, cy: Math.round((cy / H) * 10000) / 10000, z: zs,
+    keys: [], // changes made with the dial: { t, cx, cy, z }
+    now: { z: zs, cx, cy, bounds }, // as it is at this moment (picture pixels), for the frame on the screen
+  };
   api.zoom.frame(zoomFrame(bounds, cx, cy, zs));
   sendBarStatus();
 }
@@ -2549,7 +2578,7 @@ async function stopRecording({ discard = false } = {}) {
   if (R.zoomOn) {
     // still zoomed in at the end: it lasts until then
     const t = Math.round(duration / 10) / 100;
-    if (t - R.zoomOn.a >= 0.6) R.zooms.push({ ...R.zoomOn, b: t });
+    if (t - R.zoomOn.a >= 0.6) R.zooms.push(closedZoom(R.zoomOn, t));
     R.zoomOn = null;
   }
   api.zoom.frame(null);
@@ -2645,7 +2674,7 @@ function sendBarStatus() {
     marks: (R.markers || []).length,
     trans: (R.transMarks || []).length,
     zoom: !!R.zoomOn,
-    zoomPct: R.zoomOn ? Math.round(R.zoomOn.z * 100) : 0,
+    zoomPct: R.zoomOn ? Math.round(R.zoomOn.now.z * 100) : 0,
   });
 }
 
