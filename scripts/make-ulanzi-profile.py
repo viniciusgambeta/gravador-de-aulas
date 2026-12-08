@@ -1,6 +1,7 @@
 # Builds the Ulanzi Studio preset that makes an Ulanzi Dial (D100H) drive Honk!.
 #
-#   python scripts/make-ulanzi-profile.py
+#   python scripts/make-ulanzi-profile.py               the file kept in the repository (no one's device in it)
+#   python scripts/make-ulanzi-profile.py --este-dial   with this computer's Dial in it
 #
 # Writes "extras/ulanzi/Honk - Ulanzi Dial.ulanziDeckProfile": in Ulanzi Studio,
 # import it as a profile for the Dial. The file is what Ulanzi Studio itself
@@ -14,6 +15,7 @@
 import io
 import json
 import os
+import sys
 import uuid
 import zipfile
 
@@ -89,6 +91,9 @@ PAGE = {
 
 
 def device_uuid():
+    generic = '425031523436350D020D75365603B678'  # the one in Ulanzi's own default preset
+    if '--este-dial' not in sys.argv:
+        return generic
     # this computer's Dial, when Ulanzi Studio already knows it
     try:
         src = os.path.join(os.environ['APPDATA'], 'Ulanzi', 'UlanziDeck', 'Config', 'device_source.json')
@@ -97,7 +102,7 @@ def device_uuid():
                 return d['UUID']
     except (OSError, KeyError, ValueError):
         pass
-    return '425031523436350D020D75365603B678'  # the one in Ulanzi's own default preset
+    return generic
 
 
 def main():
