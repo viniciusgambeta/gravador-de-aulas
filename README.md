@@ -25,6 +25,7 @@ Se a câmera ou o microfone não aparecerem: Configurações do Windows → Priv
 - **Gravação à prova de queda**: se o app ou o computador cair no meio de uma gravação, na próxima abertura a aula é remontada a partir do que já estava no disco, com o nome, as marcas de erro, as transições e os zooms, e aparece na Galeria como rascunho.
 - **Exportar mais rápido** (Configurações → Vídeo final): cerca de 40% menos tempo, com letras pequenas um pouco menos nítidas.
 - **Em descanso**: minimizado e sem gravar, o app solta a câmera, o microfone e a captura da tela; fechar o app encerra tudo o que ele estava fazendo (avisa antes se houver uma exportação em andamento).
+- **Vídeo sobre o próprio app**: Configurações → Gravação → "Mostrar o Honk! na gravação" faz a janela do Honk!, a barra de gravação e a moldura do zoom aparecerem no vídeo (normalmente o app se esconde da captura). O roteiro continua escondido, e um aviso no topo lembra que a opção está ligada.
 - **Layouts**: 10 modelos horizontais e 8 verticais em "Novo".
 - **Vídeo final**: H.264 compacto (≈100–500 MB por hora), áudio nivelado em −16 LUFS sem estourar. A exportação pode continuar em segundo plano (dá para gravar a próxima aula enquanto isso) e avisa na barra de tarefas quando termina.
 - **Galeria**: assistir, editar, renomear, excluir e ver o status de envio ao MDE.

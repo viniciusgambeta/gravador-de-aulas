@@ -23,6 +23,7 @@
         <button class="btn ghost sm" id="btn-undo" title="Desfazer (Ctrl+Z)"><i data-icon="undo" data-size="16"></i></button>
         <button class="btn ghost sm" id="btn-redo" title="Refazer (Ctrl+Shift+Z)"><i data-icon="redo" data-size="16"></i></button>
         <span class="divider"></span>
+        <button class="exp-pill show-pill" id="show-pill" hidden title="O Honk! está aparecendo no que é gravado. Clique para abrir as configurações e desligar."><i data-icon="eye" data-size="14"></i><span>Aparece na gravação</span></button>
         <button class="exp-pill tr-pill" id="tr-pill" hidden title="Transcrição em andamento"><span class="spinner"></span><span id="tr-pill-text">Transcrevendo</span></button>
         <button class="exp-pill" id="exp-pill" hidden title="Exportação em andamento: clique para ver"><span class="spinner"></span><span id="exp-pill-pct">0%</span></button>
         <button class="btn ghost sm" id="btn-script" title="Roteiro flutuante (não aparece na gravação)"><i data-icon="script" data-size="16"></i> Roteiro</button>
@@ -250,8 +251,12 @@
           <input type="checkbox" class="switch" id="set-mirror" />
         </div>
         <div class="set-row">
-          <div class="set-label"><b>Minimizar o app ao começar a gravar</b><small>Desligado, o estúdio continua aberto (ele nunca aparece no vídeo).</small></div>
+          <div class="set-label"><b>Minimizar o app ao começar a gravar</b><small>Desligado, o estúdio continua aberto (ele não aparece no vídeo, a não ser com a opção abaixo).</small></div>
           <input type="checkbox" class="switch" id="set-minimize" />
+        </div>
+        <div class="set-row">
+          <div class="set-label"><b>Mostrar o Honk! na gravação</b><small>Para gravar um vídeo sobre o próprio app: a janela do Honk!, a barra de gravação e a moldura do zoom passam a aparecer no vídeo. O roteiro continua escondido. Desligue ao voltar às aulas normais.</small></div>
+          <input type="checkbox" class="switch" id="set-showapp" />
         </div>
         <div class="set-row">
           <div class="set-label"><b>Gravar a tela à parte, para os zooms</b><small>O zoom do editor aproxima só a tela, nítido, e a câmera fica como está. Ocupa mais espaço enquanto a aula não é exportada. Desligado, o zoom aproxima a imagem inteira.</small></div>

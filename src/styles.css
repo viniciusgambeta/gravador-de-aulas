@@ -1201,3 +1201,6 @@ body.in-gallery .title-actions .divider { display: none; }
 
 /* Honk!: the app's icon beside its name */
 .brand-logo { width: 22px; height: 22px; border-radius: 6px; display: block; box-shadow: 0 2px 10px rgba(255, 59, 85, .35); }
+
+/* the app itself is showing in what is recorded */
+.show-pill { border-color: rgba(245, 184, 74, .55); background: rgba(245, 184, 74, .14); color: #f5c873; }

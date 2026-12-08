@@ -65,6 +65,7 @@ const prefs = {
   syncByCamera: {}, // camera label -> measured delay (ms), from the clap test
   camAdjust: {}, // camera label -> { bright, contrast, sat (%), exp (camera exposure step) }
   minimizeOnRecord: false,
+  showInRecording: false, // the app's own windows appear in what is recorded (a video about the app)
   logo: null, // watermark image { path, url, name, width, height }
   logoOn: true,
   logoPos: 'tr',
@@ -1790,6 +1791,8 @@ function renderSettings() {
   $$('#set-fps button').forEach((b) => { b.disabled = R.state !== 'idle'; });
   $('#set-mirror').checked = prefs.mirror;
   $('#set-minimize').checked = prefs.minimizeOnRecord;
+  $('#set-showapp').checked = !!prefs.showInRecording;
+  $('#show-pill').hidden = !prefs.showInRecording;
   $('#set-zoomsrc').checked = prefs.zoomSource !== false;
   $('#set-zoomscale').value = String(prefs.zoomScale || 1.5);
   $('#set-zoomstep').value = String(prefs.zoomStep || 0.05);
@@ -1907,6 +1910,13 @@ function bindSettings() {
   $('#set-mirror').addEventListener('change', (e) => setMirror(e.target.checked));
   $('#set-sync-cal').addEventListener('click', openCalibration);
   $('#set-minimize').addEventListener('change', (e) => { prefs.minimizeOnRecord = e.target.checked; persist(); });
+  $('#set-showapp').addEventListener('change', (e) => {
+    prefs.showInRecording = e.target.checked;
+    persist();
+    renderSettings();
+    if (prefs.showInRecording) toast('O Honk! agora aparece no que for gravado. O aviso no topo fica até você desligar.', 'info', 6000);
+  });
+  $('#show-pill').addEventListener('click', () => openSettings('rec'));
   $('#set-zoomsrc').addEventListener('change', (e) => { prefs.zoomSource = e.target.checked; persist(); });
   $('#set-zoomscale').addEventListener('change', (e) => { prefs.zoomScale = Number(e.target.value) || 1.5; persist(); });
   $('#set-zoomstep').addEventListener('change', (e) => { prefs.zoomStep = Number(e.target.value) || 0.05; persist(); });

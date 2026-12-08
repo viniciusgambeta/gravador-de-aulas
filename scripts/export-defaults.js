@@ -21,6 +21,7 @@ delete prefs.outDir; // each person uses their own Videos folder
 delete prefs.syncByCamera; // measured per camera on each PC
 delete prefs.pythonPath; // where Python is, on this PC
 delete prefs.lastLessonName; // personal
+delete prefs.showInRecording; // only for a video about the app
 delete prefs.exportFast; // each person's choice
 for (const [key, slot] of Object.entries(SLOT)) {
   const it = prefs[key];

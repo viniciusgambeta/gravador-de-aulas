@@ -147,6 +147,18 @@ function flushSettings() {
   }
 }
 
+// The app keeps itself out of what it records: the studio, the recording bar
+// and the zoom frame. For a video about the app itself, Configurações →
+// Gravação lets them show. The script and the area picker never do.
+function shownInRecording() {
+  return !!(readSettings().prefs || {}).showInRecording;
+}
+
+function applyCaptureVisibility() {
+  const hide = !shownInRecording();
+  for (const w of [mainWin, barWin, zoomWin]) if (w && !w.isDestroyed()) w.setContentProtection(hide);
+}
+
 // Lessons recorded before the app was renamed stay where they are.
 let outDirDefault = null;
 function defaultOutDir() {
@@ -179,8 +191,9 @@ function createMainWindow() {
     },
   });
 
-  // Keep the studio itself out of the recording (and out of its own preview).
-  mainWin.setContentProtection(true);
+  // Keep the studio itself out of the recording (and out of its own preview),
+  // unless it was asked to show (a video about the app).
+  mainWin.setContentProtection(!shownInRecording());
   mainWin.removeMenu();
   mainWin.loadFile(path.join(__dirname, 'src', 'index.html'));
   mainWin.once('ready-to-show', () => {
@@ -299,7 +312,7 @@ function ensureBarWindow() {
     },
   });
   barWin.setAlwaysOnTop(true, 'screen-saver');
-  barWin.setContentProtection(true);
+  barWin.setContentProtection(!shownInRecording());
   barWin.loadFile(path.join(__dirname, 'src', 'toolbar.html'));
   barWin.on('closed', () => { barWin = null; });
   return barWin;
@@ -1888,7 +1901,7 @@ function showZoomFrame(rect) {
     });
     zoomWin.setAlwaysOnTop(true, 'screen-saver');
     zoomWin.setIgnoreMouseEvents(true);
-    zoomWin.setContentProtection(true);
+    zoomWin.setContentProtection(!shownInRecording());
     const html = `<!doctype html><meta charset="utf-8"><style>
       html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:600 13px "Segoe UI",sans-serif}
       .f{position:absolute;inset:0;border:3px solid #3ee08f;border-radius:10px;box-shadow:0 0 0 1px rgba(0,0,0,.35),inset 0 0 0 1px rgba(0,0,0,.35)}
@@ -2170,14 +2183,17 @@ function registerIpc() {
 
   ipcMain.handle('settings:get', () => readSettings());
   ipcMain.handle('settings:set', (_e, patch) => {
+    const shown = shownInRecording();
     settingsCache = { ...readSettings(), ...patch };
     writeSettingsSoon();
+    if (shownInRecording() !== shown) applyCaptureVisibility(); // at once, even mid-recording
     return true;
   });
 
   ipcMain.handle('sources:list', async () => {
     const own = new Set(
-      [mainWin, barWin, scriptWin, zoomWin, regionWin].filter((w) => w && !w.isDestroyed()).map((w) => w.getMediaSourceId()),
+      // the studio can be picked as a window to record only while it is allowed to show
+      [shownInRecording() ? null : mainWin, barWin, scriptWin, zoomWin, regionWin].filter((w) => w && !w.isDestroyed()).map((w) => w.getMediaSourceId()),
     );
     const sources = await desktopCapturer.getSources({
       types: ['screen', 'window'],
