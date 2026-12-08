@@ -1,6 +1,9 @@
-# Builds Honk! for macOS on GitHub's own Macs (a Mac app can only be built on a Mac).
-# Runs on every push to the branch "mac", or by hand: GitHub -> Actions ->
-# "Honk! para Mac" -> Run workflow. The .dmg files come out as the run's artifacts.
+# Builds Honk! for macOS on one of GitHub's own Macs (a Mac app can only be built
+# on a Mac) and tries it there: the app is started, records a few seconds, cuts
+# and exports. Runs on every push to the branch "mac", or by hand: GitHub ->
+# Actions -> "Honk! para Mac" -> Run workflow.
+# Artifacts of a run: "Honk-mac" (the .dmg files) and "teste-no-mac" (the test's
+# report, the app's log and screenshots).
 name: Honk! para Mac
 
 on:
@@ -12,9 +15,10 @@ on:
       - 'extras/**'
 
 jobs:
-  apple-silicon:
-    name: Macs com chip Apple (M1 em diante)
+  build:
+    name: Compilar e testar no Mac
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,34 +26,37 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx electron-builder --mac --arm64 --publish never
+
+      - name: Compilar para chip Apple (M1 em diante)
+        run: npx electron-builder --mac --arm64 --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Testar o app neste Mac (abrir, gravar, cortar, exportar)
+        continue-on-error: true
+        timeout-minutes: 12
+        run: node scripts/mac-smoke.mjs "dist/mac-arm64/Honk!.app"
+
+      # ffmpeg comes for the machine that installs it: ask for the Intel one, then build
+      - name: Compilar para Intel
+        continue-on-error: true
+        run: |
+          npm ci
+          npx electron-builder --mac --x64 --publish never
+        env:
+          npm_config_arch: x64
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: Honk-mac-apple-silicon
+          name: Honk-mac
           path: dist/*.dmg
           if-no-files-found: error
 
-  intel:
-    name: Macs com processador Intel
-    runs-on: macos-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      # ffmpeg comes for the machine that installs it: ask for the Intel one
-      - run: npm ci
-        env:
-          npm_config_arch: x64
-      - run: npx electron-builder --mac --x64 --publish never
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: Honk-mac-intel
-          path: dist/*.dmg
-          if-no-files-found: error
+          name: teste-no-mac
+          path: smoke/
+          if-no-files-found: warn

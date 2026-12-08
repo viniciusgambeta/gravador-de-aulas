@@ -19,4 +19,5 @@ exports.default = async function afterPack(context) {
     execFileSync('codesign', ['--force', '--sign', '-', ffmpeg], { stdio: 'inherit' });
   }
   execFileSync('codesign', ['--force', '--deep', '--sign', '-', app], { stdio: 'inherit' });
+  console.log(`  • signed ad hoc (no Apple certificate)  app=${app} ffmpeg=${fs.existsSync(ffmpeg)}`);
 };
