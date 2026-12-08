@@ -35,7 +35,7 @@ jobs:
       - name: Testar o app neste Mac (abrir, gravar, cortar, exportar)
         continue-on-error: true
         timeout-minutes: 12
-        run: node scripts/mac-smoke.mjs "dist/mac-arm64/Honk!.app"
+        run: node scripts/mac-smoke.mjs "$(ls -d dist/mac-arm64/*.app | head -1)"
 
       # ffmpeg comes for the machine that installs it: ask for the Intel one, then build
       - name: Compilar para Intel
