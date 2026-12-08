@@ -1,6 +1,7 @@
 # Draws Honk!'s icon (a record button inside a viewfinder, on red) and writes
-# build/icon.png (1024 px: the window and the page) and build/icon.ico (the
-# sizes Windows uses: installer, shortcuts, taskbar).
+#   build/icon.png      1024 px: the window and the page (Windows)
+#   build/icon.ico      the sizes Windows uses: installer, shortcuts, taskbar
+#   build/icon-mac.png  1024 px with the margin and the rounder corners macOS icons have
 #
 #   python scripts/make-icon.py
 #
@@ -44,7 +45,8 @@ def bracket():
     return m
 
 
-def main():
+def render(radius):
+    # the icon at full size, its corners rounded by `radius` (grid units)
     img = gradient().convert('RGBA')
     d = ImageDraw.Draw(img)
     circle(d, 64, WHITE)
@@ -54,15 +56,23 @@ def main():
     white = Image.new('RGBA', (N, N), WHITE + (255,))
     for m in (tl, tl.transpose(Image.FLIP_LEFT_RIGHT), tl.transpose(Image.FLIP_TOP_BOTTOM), tl.transpose(Image.ROTATE_180)):
         img.paste(white, (0, 0), m)
-    # rounded square: the corners are transparent
     shape = Image.new('L', (N, N), 0)
-    ImageDraw.Draw(shape).rounded_rectangle((0, 0, N - 1, N - 1), radius=px(44), fill=255)
+    ImageDraw.Draw(shape).rounded_rectangle((0, 0, N - 1, N - 1), radius=px(radius), fill=255)
     img.putalpha(shape)
-    out = img.resize((SIZE, SIZE), Image.LANCZOS)
+    return img
+
+
+def main():
     build = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'build')
+    out = render(44).resize((SIZE, SIZE), Image.LANCZOS)
     out.save(os.path.join(build, 'icon.png'))
     out.save(os.path.join(build, 'icon.ico'), sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
-    print('icon written:', out.size)
+    # macOS: the shape takes 824 of the 1024 px, corners a little rounder
+    body = render(54).resize((824, 824), Image.LANCZOS)
+    mac = Image.new('RGBA', (SIZE, SIZE), (0, 0, 0, 0))
+    mac.paste(body, (100, 100), body)
+    mac.save(os.path.join(build, 'icon-mac.png'))
+    print('icons written:', out.size, 'and the macOS one')
 
 
 if __name__ == '__main__':

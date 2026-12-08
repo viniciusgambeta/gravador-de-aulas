@@ -70,6 +70,22 @@ O tamanho de cada clique do dial no zoom fica em Configurações → Gravação 
 
 Os três botões de cima enviam os atalhos de sempre (`Alt+Shift+Z`, `Alt+Shift+M`, `Alt+Shift+T`). O dial e os botões laterais enviam `F13` a `F23`, teclas que nenhum teclado tem e por isso não atrapalham outros programas; qualquer outro controle que envie essas teclas funciona igual. Para refazer o arquivo: `python scripts/make-ulanzi-profile.py`.
 
+## Mac
+
+O Honk! também roda em macOS 13 ou mais novo. Um app de Mac só pode ser compilado num Mac, então há dois caminhos:
+
+- **Num Mac**: com o Node.js 20+ instalado, na pasta do projeto, `npm install` e depois `npm run dist:mac`. O `.dmg` sai em `dist/`.
+- **No GitHub**: em Actions → "Honk! para Mac" → Run workflow. Os `.dmg` (chip Apple e Intel) ficam nos artefatos da execução.
+
+O app não tem assinatura da Apple (isso exige uma conta de desenvolvedor paga). Na primeira vez o macOS bloqueia a abertura: abra Ajustes do Sistema → Privacidade e Segurança e clique em **Abrir Mesmo Assim**. Depois, permita **Gravação de Tela e Áudio do Sistema**, **Câmera** e **Microfone** quando o sistema pedir, e abra o Honk! de novo. Sem assinatura, o macOS volta a pedir essas permissões a cada versão nova instalada.
+
+Diferenças em relação ao Windows:
+
+- Os atalhos são os mesmos, com a tecla Option (⌥, marcada "alt") no lugar de Alt, e Command (⌘) no lugar de Ctrl dentro do app.
+- O som do computador vem pelo próprio macOS (13 ou mais novo), sem instalar nada.
+- A transcrição usa o Python do Mac (`python3` com `faster-whisper`), no processador.
+- O instalador gerado no GitHub não leva a intro e a transição da equipe (elas não ficam no repositório): configure-as em Configurações.
+
 ## Desenvolvimento
 
 ```bash
@@ -78,6 +94,7 @@ npm start                         # roda o app
 node scripts/export-defaults.js   # usa as configurações deste PC como padrão da equipe
 npm run dist                      # gera o instalador em dist/
 npm run dist:beta                 # instalador beta, que convive com a versão instalada
+npm run dist:mac                  # .dmg para macOS (só funciona num Mac)
 ```
 
 `build/defaults/` guarda os padrões que vão no instalador (layouts, preferências e as mídias de intro/transição/logo). As mídias não ficam no repositório: rode `node scripts/export-defaults.js` no PC com as configurações desejadas antes de gerar o instalador.

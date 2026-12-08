@@ -291,7 +291,10 @@ class Transcriber {
   async detect(force = false) {
     if (this.found && !force) return this.found;
     const { python } = this.getConfig();
-    const tries = [python, 'python', 'py'].filter(Boolean);
+    // a Mac's apps do not see the terminal's PATH: the usual places are tried by name
+    const tries = process.platform === 'darwin'
+      ? [python, 'python3', '/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3', 'python'].filter(Boolean)
+      : [python, 'python', 'py'].filter(Boolean);
     const code = 'import json,faster_whisper,ctranslate2;print(json.dumps({"fw":faster_whisper.__version__,"gpu":ctranslate2.get_cuda_device_count()}))';
     for (const cmd of [...new Set(tries)]) {
       const r = await run(cmd, cmd === 'py' ? ['-3', '-c', code] : ['-c', code], { timeout: 30000 });

@@ -29,6 +29,10 @@ contextBridge.exposeInMainWorld('api', {
     frame: (rect) => ipcRenderer.send('zoom:frame', rect),
   },
   openRelease: (url) => ipcRenderer.invoke('app:openRelease', url),
+  perm: {
+    status: () => ipcRenderer.invoke('perm:status'),
+    open: (kind) => ipcRenderer.invoke('perm:open', kind),
+  },
 
   media: {
     probe: (file) => ipcRenderer.invoke('media:probe', file),
@@ -97,6 +101,7 @@ contextBridge.exposeInMainWorld('api', {
     onHotkey: on('hotkey'),
     focus: () => ipcRenderer.invoke('ui:focus'),
     onAway: on('ui:away'),
+    onMenu: on('menu'),
     onBarAction: on('bar:action'),
   },
 

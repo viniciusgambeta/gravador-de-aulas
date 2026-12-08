@@ -283,8 +283,8 @@ export class Gallery {
     const ok = await this.confirm({
       title: `Excluir “${it.title}”?`,
       text: it.kind === 'project'
-        ? 'A pasta da aula, com todos os arquivos, vai para a Lixeira do Windows.'
-        : 'O arquivo vai para a Lixeira do Windows.',
+        ? 'A pasta da aula, com todos os arquivos, vai para a Lixeira.'
+        : 'O arquivo vai para a Lixeira.',
       ok: 'Excluir',
       danger: true,
     });

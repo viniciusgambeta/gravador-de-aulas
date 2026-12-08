@@ -11,7 +11,8 @@
     "start": "electron .",
     "dist": "electron-builder --win",
     "dist:beta": "electron-builder --win --config build/beta.config.js",
-    "pack": "electron-builder --win --dir"
+    "pack": "electron-builder --win --dir",
+    "dist:mac": "electron-builder --mac"
   },
   "build": {
     "appId": "com.agenciadebolso.honk",
@@ -67,7 +68,27 @@
         "to": "transcrever.py"
       }
     ],
-    "executableName": "Honk"
+    "executableName": "Honk",
+    "afterPack": "build/after-pack.js",
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.video",
+      "icon": "build/icon-mac.png",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "extendInfo": {
+        "NSCameraUsageDescription": "O Honk! usa a câmera para gravar você nas aulas.",
+        "NSMicrophoneUsageDescription": "O Honk! usa o microfone para gravar a sua voz nas aulas.",
+        "NSAudioCaptureUsageDescription": "O Honk! grava o som do computador quando você liga essa opção."
+      }
+    },
+    "dmg": {
+      "title": "Honk!",
+      "artifactName": "Honk-${version}-${arch}.dmg"
+    }
   },
   "dependencies": {
     "ffmpeg-static": "^5.3.0",

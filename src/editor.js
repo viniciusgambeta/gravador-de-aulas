@@ -241,7 +241,7 @@ export class Editor {
     let y = o.y + dy;
     let gx = null;
     let gy = null;
-    if (!e.ctrlKey) {
+    if (!(e.ctrlKey || e.metaKey)) {
       const sx = this.snap([x, x + o.w / 2, x + o.w], this.snapTargets('x', d.name), scale);
       const sy = this.snap([y, y + o.h / 2, y + o.h], this.snapTargets('y', d.name), scale);
       x += sx.delta;
@@ -269,7 +269,7 @@ export class Editor {
 
     let gx = null;
     let gy = null;
-    if (!e.ctrlKey) {
+    if (!(e.ctrlKey || e.metaKey)) {
       const tx = this.snapTargets('x', d.name);
       const ty = this.snapTargets('y', d.name);
       if (hd.includes('w')) { const s = this.snap([x1], tx, scale); x1 += s.delta; gx = s.at; }
@@ -361,7 +361,7 @@ export class Editor {
 
     const layer = this.getScene()[name];
     const factor = Math.exp(-e.deltaY * 0.0015);
-    if (e.ctrlKey) {
+    if ((e.ctrlKey || e.metaKey)) {
       // Ctrl + wheel: resize the frame around the cursor.
       const w = clamp(layer.w * factor, MIN, this.W * 3);
       const k = w / layer.w;

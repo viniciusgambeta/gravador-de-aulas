@@ -1,6 +1,6 @@
 const {
   app, BrowserWindow, ipcMain, desktopCapturer, screen, dialog, shell,
-  globalShortcut, session, safeStorage, powerSaveBlocker,
+  globalShortcut, session, safeStorage, powerSaveBlocker, systemPreferences, Menu,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -22,7 +22,15 @@ const tmpPath = (name) => path.join(os.tmpdir(), CHANNEL === 'stable' ? name : `
 
 const MDE_DEFAULT_URL = 'https://wzdnpbinsxcbdosyaksz.supabase.co/functions/v1/lesson-upload-api';
 
-app.setAppUserModelId(`com.agenciadebolso.honk${CHANNEL === 'stable' ? '' : `.${CHANNEL}`}`);
+// macOS. (In development, GRAVADOR_FAKE_MAC=1 makes Windows take the Mac's
+// paths that do not need the Mac itself: layout, menu, the computer's sound.)
+const REAL_MAC = process.platform === 'darwin';
+const MAC = REAL_MAC || (!app.isPackaged && !!process.env.GRAVADOR_FAKE_MAC);
+
+if (process.platform === 'win32') app.setAppUserModelId(`com.agenciadebolso.honk${CHANNEL === 'stable' ? '' : `.${CHANNEL}`}`);
+// The Mac hands the computer's sound over with a screen share: the pieces of
+// Chromium that do it, by the names they have had (an unknown name is ignored).
+if (MAC) app.commandLine.appendSwitch('enable-features', 'MacLoopbackAudioForScreenShare,MacSckSystemAudioLoopbackOverride,MacCatapSystemAudioLoopbackCapture');
 // The level meters and the audio mix must run before the user clicks anything.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 // Chromium's "window is covered" detection sometimes misfires (multi-monitor,
@@ -182,8 +190,10 @@ function createMainWindow() {
     backgroundColor: '#0c0d11',
     title: PKG.productName,
     icon: ICON,
-    titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#0c0d11', symbolColor: '#a9afbd', height: 44 },
+    // Windows draws its buttons over the top right; the Mac keeps its three on the left
+    ...(MAC
+      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 15 } }
+      : { titleBarStyle: 'hidden', titleBarOverlay: { color: '#0c0d11', symbolColor: '#a9afbd', height: 44 } }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -194,7 +204,7 @@ function createMainWindow() {
   // Keep the studio itself out of the recording (and out of its own preview),
   // unless it was asked to show (a video about the app).
   mainWin.setContentProtection(!shownInRecording());
-  mainWin.removeMenu();
+  if (!MAC) mainWin.removeMenu(); // the Mac's menu is the bar at the top of the screen (setMacMenu)
   mainWin.loadFile(path.join(__dirname, 'src', 'index.html'));
   mainWin.once('ready-to-show', () => {
     if (CHANNEL === 'dev' && process.env.GRAVADOR_OFFSCREEN) {
@@ -271,6 +281,35 @@ function createMainWindow() {
   });
 }
 
+// Above everything, full-screen programs included (on the Mac that takes one more step).
+function overEverything(win) {
+  win.setAlwaysOnTop(true, 'screen-saver');
+  if (REAL_MAC) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+}
+
+// The Mac's menu bar. Without an Edit menu, copy and paste do not work in the
+// text fields. Undo and redo go to the page, which knows whether a text is
+// being typed or the lesson or the layout is what should go back.
+function setMacMenu() {
+  const send = (cmd) => () => sendMain('menu', cmd);
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: 'appMenu' },
+    {
+      label: 'Editar',
+      submenu: [
+        { label: 'Desfazer', accelerator: 'CmdOrCtrl+Z', click: send('undo') },
+        { label: 'Refazer', accelerator: 'Shift+CmdOrCtrl+Z', click: send('redo') },
+        { type: 'separator' },
+        { role: 'cut', label: 'Recortar' },
+        { role: 'copy', label: 'Copiar' },
+        { role: 'paste', label: 'Colar' },
+        { role: 'selectAll', label: 'Selecionar tudo' },
+      ],
+    },
+    { role: 'windowMenu' },
+  ]));
+}
+
 function sendMain(channel, payload) {
   if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(channel, payload);
 }
@@ -311,7 +350,7 @@ function ensureBarWindow() {
       backgroundThrottling: false,
     },
   });
-  barWin.setAlwaysOnTop(true, 'screen-saver');
+  overEverything(barWin);
   barWin.setContentProtection(!shownInRecording());
   barWin.loadFile(path.join(__dirname, 'src', 'toolbar.html'));
   barWin.on('closed', () => { barWin = null; });
@@ -1843,7 +1882,7 @@ async function selectRegion(displayId) {
     backgroundColor: '#00000000',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true },
   });
-  regionWin.setAlwaysOnTop(true, 'screen-saver');
+  overEverything(regionWin);
   regionWin.setContentProtection(true);
   regionWin.setBounds(display.bounds);
   await regionWin.loadFile(path.join(__dirname, 'src', 'region.html'));
@@ -1899,7 +1938,7 @@ function showZoomFrame(rect) {
       backgroundColor: '#00000000',
       webPreferences: { contextIsolation: true },
     });
-    zoomWin.setAlwaysOnTop(true, 'screen-saver');
+    overEverything(zoomWin);
     zoomWin.setIgnoreMouseEvents(true);
     zoomWin.setContentProtection(!shownInRecording());
     const html = `<!doctype html><meta charset="utf-8"><style>
@@ -2066,7 +2105,7 @@ function registerTranscribeIpc() {
   ipcMain.handle('ai:setKey', async (_e, key) => {
     const clean = String(key || '').trim();
     if (!clean) return { ok: false, message: 'Cole a chave primeiro.' };
-    if (!safeStorage.isEncryptionAvailable()) return { ok: false, message: 'O Windows não permitiu guardar a chave com segurança.' };
+    if (!safeStorage.isEncryptionAvailable()) return { ok: false, message: 'O sistema não permitiu guardar a chave com segurança.' };
     settingsCache = { ...readSettings(), openaiKeyEnc: safeStorage.encryptString(clean).toString('base64') };
     writeSettingsSoon();
     return { ...(await checkKey(clean)), ...aiInfo() };
@@ -2123,7 +2162,7 @@ function registerMdeIpc() {
   ipcMain.handle('mde:setKey', async (_e, key) => {
     const clean = String(key || '').trim();
     if (!clean) return { ok: false, message: 'Cole a chave primeiro.' };
-    if (!safeStorage.isEncryptionAvailable()) return { ok: false, message: 'O Windows não permitiu guardar a chave com segurança.' };
+    if (!safeStorage.isEncryptionAvailable()) return { ok: false, message: 'O sistema não permitiu guardar a chave com segurança.' };
     settingsCache = { ...readSettings(), mdeKeyEnc: safeStorage.encryptString(clean).toString('base64') };
     writeSettingsSoon();
     const res = await mde.test();
@@ -2173,7 +2212,19 @@ function registerIpc() {
   registerMdeIpc();
   registerTranscribeIpc();
   registerExtrasIpc();
+  // macOS asks the person before an app may see the screen, the camera or hear the microphone
+  ipcMain.handle('perm:status', () => (REAL_MAC ? {
+    screen: systemPreferences.getMediaAccessStatus('screen'),
+    camera: systemPreferences.getMediaAccessStatus('camera'),
+    mic: systemPreferences.getMediaAccessStatus('microphone'),
+  } : null));
+  ipcMain.handle('perm:open', (_e, kind) => {
+    const pane = { screen: 'Privacy_ScreenCapture', camera: 'Privacy_Camera', mic: 'Privacy_Microphone' }[kind];
+    if (REAL_MAC && pane) shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${pane}`);
+  });
+
   ipcMain.handle('app:info', () => ({
+    platform: MAC ? 'darwin' : process.platform,
     name: PKG.productName,
     version: app.getVersion(),
     channel: CHANNEL,
@@ -2209,7 +2260,9 @@ function registerIpc() {
         const isScreen = s.id.startsWith('screen');
         const display = isScreen ? displays.find((d) => String(d.id) === String(s.display_id)) : null;
         const thumb = s.thumbnail.getSize();
-        const px = display ? screen.dipToScreenRect(null, display.bounds) : null;
+        // real pixels: Windows tells; elsewhere, the size times the display's scale
+        const px = !display ? null : process.platform === 'win32' ? screen.dipToScreenRect(null, display.bounds)
+          : { width: Math.round(display.size.width * display.scaleFactor), height: Math.round(display.size.height * display.scaleFactor) };
         return {
           id: s.id,
           name: s.name,
@@ -2556,6 +2609,21 @@ app.whenReady().then(async () => {
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => (
     ['media', 'display-capture'].includes(permission)
   ));
+
+  if (MAC) {
+    setMacMenu();
+    // the computer's sound: the page asks for a screen share and gets the sound with it
+    session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
+      desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
+        .then((sources) => callback(sources.length ? { video: sources[0], audio: 'loopback' } : {}))
+        .catch(() => callback({}));
+    });
+  }
+  if (REAL_MAC) {
+    // asked once by macOS itself; the screen has no such request (the page tells how to allow it)
+    systemPreferences.askForMediaAccess('camera').catch(() => {});
+    systemPreferences.askForMediaAccess('microphone').catch(() => {});
+  }
 
   await applyBundledDefaults();
   registerIpc();

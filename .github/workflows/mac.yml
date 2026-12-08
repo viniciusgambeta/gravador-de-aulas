@@ -1,0 +1,50 @@
+# Builds Honk! for macOS on GitHub's own Macs (a Mac app can only be built on a Mac).
+# Start it by hand: GitHub -> Actions -> "Honk! para Mac" -> Run workflow, on the branch to build.
+# The .dmg files come out as the run's artifacts.
+name: Honk! para Mac
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apple-silicon:
+    name: Macs com chip Apple (M1 em diante)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx electron-builder --mac --arm64 --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Honk-mac-apple-silicon
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  intel:
+    name: Macs com processador Intel
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # ffmpeg comes for the machine that installs it: ask for the Intel one
+      - run: npm ci
+        env:
+          npm_config_arch: x64
+      - run: npx electron-builder --mac --x64 --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Honk-mac-intel
+          path: dist/*.dmg
+          if-no-files-found: error

@@ -1204,3 +1204,6 @@ body.in-gallery .title-actions .divider { display: none; }
 
 /* the app itself is showing in what is recorded */
 .show-pill { border-color: rgba(245, 184, 74, .55); background: rgba(245, 184, 74, .14); color: #f5c873; }
+
+/* macOS: the window's three buttons are on the left; nothing is drawn over the right */
+body.mac .titlebar { padding: 0 16px 0 88px; }

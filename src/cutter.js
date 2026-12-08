@@ -1501,7 +1501,7 @@ export class Cutter {
       this.renderAll();
     });
     c.addEventListener('wheel', (e) => {
-      if (e.ctrlKey) {
+      if ((e.ctrlKey || e.metaKey)) {
         // many wheel events arrive per frame: zoom once per frame
         e.preventDefault();
         this.zoomBy = (this.zoomBy || 1) * Math.exp(-e.deltaY * 0.002);
@@ -1808,40 +1808,40 @@ export class Cutter {
     // A focused button would also "click" on Space; the editor owns that key.
     if (e.target instanceof HTMLButtonElement) e.target.blur();
     if (k === ' ') this.togglePlay();
-    else if (!e.ctrlKey && lower === 'l') this.shuttleForward();
-    else if (!e.ctrlKey && lower === 'k') { this.pause(); this.setSpeed(0, false); }
-    else if (!e.ctrlKey && lower === 'j') this.shuttleBack();
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'l') this.shuttleForward();
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'k') { this.pause(); this.setSpeed(0, false); }
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'j') this.shuttleBack();
     else if (k === 'ArrowLeft') this.seek(this.t - (e.shiftKey ? 5 : 1));
     else if (k === 'ArrowRight') this.seek(this.t + (e.shiftKey ? 5 : 1));
     else if (k === ',') this.seek(this.t - frame);
     else if (k === '.') this.seek(this.t + frame);
     else if (k === 'ArrowUp') this.gotoSeam(-1);
     else if (k === 'ArrowDown') this.gotoSeam(1);
-    else if (!e.ctrlKey && lower === 'p') this.previewCut();
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'p') this.previewCut();
     else if (k === '?' || k === 'F1') this.toggleKeys();
     else if (k === 'Home') this.seek(0);
     else if (k === 'End') this.seek(this.outDur);
     else if (k === 'Delete' || k === 'Backspace') this.removeKey();
-    else if (e.ctrlKey && lower === 'z' && !e.shiftKey) this.undo();
-    else if (e.ctrlKey && (lower === 'y' || (lower === 'z' && e.shiftKey))) this.redo();
-    else if (!e.ctrlKey && lower === 'q') this.removeBefore();
-    else if (!e.ctrlKey && lower === 'w') this.removeAfter();
-    else if (!e.ctrlKey && lower === 't') this.transitionAtPlayhead();
-    else if (!e.ctrlKey && lower === 'm') this.addMarker();
-    else if (!e.ctrlKey && lower === 'n') this.gotoNext(e.shiftKey ? -1 : 1);
-    else if (!e.ctrlKey && lower === 'x') this.dismissFiller();
-    else if (!e.ctrlKey && e.shiftKey && lower === 'z') {
+    else if ((e.ctrlKey || e.metaKey) && lower === 'z' && !e.shiftKey) this.undo();
+    else if ((e.ctrlKey || e.metaKey) && (lower === 'y' || (lower === 'z' && e.shiftKey))) this.redo();
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'q') this.removeBefore();
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'w') this.removeAfter();
+    else if (!(e.ctrlKey || e.metaKey) && lower === 't') this.transitionAtPlayhead();
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'm') this.addMarker();
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'n') this.gotoNext(e.shiftKey ? -1 : 1);
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'x') this.dismissFiller();
+    else if (!(e.ctrlKey || e.metaKey) && e.shiftKey && lower === 'z') {
       if (this.zoomDrawing) { this.endZoomDraw(); this.renderZoomBox(); } else this.startZoomDraw();
-    } else if (!e.ctrlKey && lower === 'b') {
+    } else if (!(e.ctrlKey || e.metaKey) && lower === 'b') {
       if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); } else this.startBlurDraw();
     }
-    else if (!e.ctrlKey && (k === '+' || k === '=')) this.zoomAt(1.6, this.xOf(this.t));
-    else if (!e.ctrlKey && k === '-') this.zoomAt(1 / 1.6, this.xOf(this.t));
-    else if (!e.ctrlKey && k === '0') this.setPps(this.fitPps(), 0);
-    else if (!e.ctrlKey && lower === 'z' && this.sel) this.zoomToSel();
+    else if (!(e.ctrlKey || e.metaKey) && (k === '+' || k === '=')) this.zoomAt(1.6, this.xOf(this.t));
+    else if (!(e.ctrlKey || e.metaKey) && k === '-') this.zoomAt(1 / 1.6, this.xOf(this.t));
+    else if (!(e.ctrlKey || e.metaKey) && k === '0') this.setPps(this.fitPps(), 0);
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'z' && this.sel) this.zoomToSel();
     else if (k === 'Enter' && this.seams[this.focus]) { this.seek(Math.max(0, this.seams[this.focus].o - 2)); this.play(); }
-    else if (!e.ctrlKey && lower === 'i') this.markSel('a');
-    else if (!e.ctrlKey && lower === 'o') this.markSel('b');
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'i') this.markSel('a');
+    else if (!(e.ctrlKey || e.metaKey) && lower === 'o') this.markSel('b');
     else if (k === 'Escape') {
       if (this.blurDrawing) { this.endBlurDraw(); this.renderBlurs(true); }
       else if (this.zoomDrawing) { this.endZoomDraw(); this.renderZoomBox(); }
@@ -2082,7 +2082,7 @@ export class Cutter {
   async discard() {
     const ok = await this.confirm({
       title: 'Descartar esta gravação?',
-      text: 'Os arquivos vão para a Lixeira do Windows.',
+      text: 'Os arquivos vão para a Lixeira.',
       ok: 'Descartar',
       cancel: 'Cancelar',
       danger: true,
@@ -3168,7 +3168,7 @@ export class Cutter {
     const top = RULER + 4 + strip + lanes.length * LANE;
     const th = H - top - 6;
     const mid = top + th / 2;
-    const font = '"Segoe UI Variable Text", "Segoe UI", sans-serif';
+    const font = '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
     ctx.clearRect(0, 0, W, H);
 
     // effect lanes: zooms (green) and blurred areas (blue); each bar's ends can be dragged

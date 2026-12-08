@@ -18,6 +18,8 @@ hydrateIcons();
 // ================================================================== state
 
 const info = await api.info();
+const MAC = info.platform === 'darwin';
+if (MAC) document.body.classList.add('mac');
 if (info.channel === 'beta' || /beta/i.test(info.version || '')) {
   $('.brand-name').insertAdjacentHTML('beforeend', ` <span class="beta-pill" title="Versão ${esc(info.version || '')}">Beta</span>`);
 }
@@ -1258,14 +1260,24 @@ async function setSystemAudio(on) {
     if (!sourceList.length) sourceList = await api.listSources();
     const scr = (S.screen && S.screen.type === 'screen' ? S.screen : null) || sourceList.find((s) => s.type === 'screen');
     if (!scr) throw new Error('Nenhuma tela encontrada.');
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { mandatory: { chromeMediaSource: 'desktop' } },
-      video: {
-        mandatory: {
-          chromeMediaSource: 'desktop', chromeMediaSourceId: scr.id, maxWidth: 320, maxHeight: 180, maxFrameRate: 1,
+    let stream;
+    if (MAC) {
+      // the Mac hands the computer's sound over with a screen share (macOS 13 or newer)
+      stream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
+      if (!stream.getAudioTracks().length) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error('Este macOS não entregou o som do computador (precisa do macOS 13 ou mais novo).');
+      }
+    } else {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { mandatory: { chromeMediaSource: 'desktop' } },
+        video: {
+          mandatory: {
+            chromeMediaSource: 'desktop', chromeMediaSourceId: scr.id, maxWidth: 320, maxHeight: 180, maxFrameRate: 1,
+          },
         },
-      },
-    });
+      });
+    }
     stream.getVideoTracks().forEach((t) => { t.stop(); stream.removeTrack(t); });
     if (token !== sysToken) { stream.getTracks().forEach((t) => t.stop()); return; }
     streams.sys = stream;
@@ -1282,7 +1294,7 @@ async function setSystemAudio(on) {
 function friendlyError(err) {
   const name = err && err.name;
   if (name === 'NotReadableError') return 'O dispositivo pode estar em uso por outro programa.';
-  if (name === 'NotAllowedError') return 'Verifique as permissões de privacidade do Windows.';
+  if (name === 'NotAllowedError') return MAC ? 'Verifique as permissões em Ajustes do Sistema → Privacidade e Segurança.' : 'Verifique as permissões de privacidade do Windows.';
   if (name === 'OverconstrainedError' || name === 'NotFoundError') return 'O dispositivo não foi encontrado.';
   return err && err.message ? err.message : '';
 }
@@ -1640,7 +1652,7 @@ function renderDeviceSelects() {
   const micSel = $('#mic-select');
   camSel.innerHTML = cameras().map((c) => `<option value="${esc(c.deviceId)}">${esc(cleanLabel(c.label) || 'Câmera')}</option>`).join('')
     + '<option value="">Sem câmera</option>';
-  micSel.innerHTML = mics().map((m) => `<option value="${esc(m.deviceId)}">${esc(m.deviceId === 'default' ? `${cleanLabel(m.label)} · padrão do Windows` : cleanLabel(m.label) || 'Microfone')}</option>`).join('')
+  micSel.innerHTML = mics().map((m) => `<option value="${esc(m.deviceId)}">${esc(m.deviceId === 'default' ? `${cleanLabel(m.label)} · padrão do sistema` : cleanLabel(m.label) || 'Microfone')}</option>`).join('')
     + '<option value="">Sem microfone</option>';
   camSel.value = S.cameraId || '';
   micSel.value = S.micId || '';
@@ -2253,6 +2265,21 @@ async function nudgeZoom(dir) {
 function closedZoom(on, b) {
   return { a: on.a, b, cx: on.cx, cy: on.cy, z: on.z, ...(on.keys.length ? { keys: on.keys } : {}) };
 }
+
+// Undo and redo from the Mac's menu bar: in a text field it is the typing that
+// goes back; otherwise the lesson being edited, or the layout.
+function menuCommand(cmd) {
+  if (cmd !== 'undo' && cmd !== 'redo') return;
+  const el = document.activeElement;
+  if (el && el.matches && el.matches('input:not([type]), input[type=text], input[type=password], input[type=search], textarea')) {
+    document.execCommand(cmd);
+    return;
+  }
+  if (document.querySelector('.backdrop:not([hidden]), .busy:not([hidden])')) return;
+  if (cutter.isOpen) cutter[cmd]();
+  else if (!gallery.isOpen) (cmd === 'undo' ? undo : redo)();
+}
+api.ui.onMenu(menuCommand);
 
 // The same buttons serve both moments. While recording they mark and zoom;
 // with the editor open and the window in front, they edit.
@@ -3156,7 +3183,7 @@ function bindStudio() {
 
   document.addEventListener('keydown', (e) => {
     if (cutter.isOpen) return; // the editor has its own shortcuts
-    const typing = e.target.matches('input[type=text], input[type=number], select, textarea');
+    const typing = !!e.target.matches && e.target.matches('input[type=text], input[type=number], select, textarea');
     const modalOpen = $$('.backdrop').some((b) => !b.hidden);
     if (e.key === 'Escape') {
       if (modalOpen) closeModals();
@@ -3166,9 +3193,10 @@ function bindStudio() {
     }
     if (typing || modalOpen || gallery.isOpen) return;
     const k = e.key.toLowerCase();
-    if (e.ctrlKey && k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
-    if (e.ctrlKey && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); redo(); return; }
-    if (!e.ctrlKey && !e.altKey && /^[1-9]$/.test(e.key)) {
+    const mod = e.ctrlKey || e.metaKey; // Ctrl, or Command on a Mac
+    if (mod && k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
+    if (mod && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); redo(); return; }
+    if (!mod && !e.altKey && /^[1-9]$/.test(e.key)) {
       const l = layouts()[Number(e.key) - 1];
       if (l) setActiveLayout(l.id);
       return;
@@ -3288,7 +3316,16 @@ bindExtras();
 applyLogo();
 renderAreaRow();
 
+// macOS only lets an app see the screen after the person allows it in the system's settings.
+if (MAC) {
+  api.perm.status().then((p) => {
+    if (!p || p.screen === 'granted') return;
+    toast('O macOS precisa permitir a gravação da tela: Ajustes do Sistema → Privacidade e Segurança → Gravação de Tela e Áudio do Sistema. Depois de permitir, feche o Honk! e abra de novo.',
+      'info', 40000, { label: 'Abrir Ajustes', onClick: () => api.perm.open('screen') });
+  }).catch(() => {});
+}
+
 window.__app = {
-  setAway, isSuspended: () => captureSuspended, controller, nudgeZoom, editingNow,
+  setAway, isSuspended: () => captureSuspended, controller, nudgeZoom, editingNow, menuCommand, setSystemAudio,
   S, R, prefs, compositor, screenMapping, stageOf, zoomView, mixer, feeds, cutter, gallery, startRecording, stopRecording, togglePause, setActiveLayout, setOrientation, setView, exportProject,
 };
